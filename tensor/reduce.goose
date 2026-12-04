@@ -1,8 +1,17 @@
-// tensor/reduce.goose -- full and single-axis reductions.
+// tensor/reduce.goose -- full and axis reductions, with `keepdims`.
 //
-// Single-axis only for now; multi-axis and keepdims are a later layer. The
-// axis reduction walks the source in logical order and maps each coordinate to
-// the destination with one dimension removed, so either side may be strided.
+// The axis form takes a set of axes, not one axis, and can retain the reduced
+// axes as size 1. Retaining them is what makes the normalisation pattern work
+// without a reshape between every step:
+//
+//   sum_into(rowsum, x, axes, true);      // x: (n, d) -> (1, d)
+//   div_into(dst, x, rowsum);             // broadcast_to is then unnecessary
+//
+// The reductions walk the source in logical order and map each coordinate into
+// the destination with the reduced axes dropped or pinned to 0, so either side
+// may be strided. `max` and `min` make two passes (one to seed each destination
+// from the first element of its region, one to update); `sum` and `mean` make
+// one.
 
 namespace tensor;
 
@@ -10,10 +19,206 @@ import std;
 import core;
 import views;
 import ops;
+import kernels;
+
+// How a source axis maps into the destination.
+struct Plan {
+    map:  i64[MAX_RANK],    // src axis -> dst axis (-1 when dropped)
+    mark: bool[MAX_RANK],   // src axis is reduced
+    nred: i64,              // product of the reduced sizes
+}
+
+fn plan_reduce<T>(dst: View<T>, src: View<T>, axes: const i64[:],
+                  keepdims: bool, what: u8[:]) -> Plan {
+    var p = Plan { nred: 1, .. };
+    if axes.len > src.rank {
+        fail(str(what, ": ", axes.len, " axes given for a rank-", src.rank, " view"));
+    }
+    if axes.len == 0 {
+        // "reduce everything": the result is one element, shaped [1] or all ones.
+        for d in src.rank { p.mark[d] = true; }
+        p.nred = numel(src);
+        if keepdims {
+            if dst.rank != src.rank { fail(str(what, ": keepdims needs the source rank")); }
+            for d in src.rank {
+                if dst.shape[d] != 1 { fail(str(what, ": axis ", d, " must be 1 with keepdims")); }
+            }
+        } else {
+            if dst.rank != 1 || dst.shape[0] != 1 {
+                fail(str(what, ": a full reduction writes one element"));
+            }
+        }
+        return p;
+    }
+    for a in axes {
+        if a < 0 || a >= src.rank { fail(str(what, ": axis ", a, " out of range")); }
+        if p.mark[a] { fail(str(what, ": axis ", a, " appears twice")); }
+        p.mark[a] = true;
+        p.nred *= src.shape[a];
+    }
+    var kept: i64 = src.rank - axes.len;
+    if keepdims {
+        if dst.rank != src.rank {
+            fail(str(what, ": keepdims needs a rank-", src.rank, " destination, got ", dst.rank));
+        }
+        var j: i64 = 0;
+        for d in src.rank {
+            if p.mark[d] {
+                if dst.shape[d] != 1 {
+                    fail(str(what, ": reduced axis ", d, " must be 1 in the destination"));
+                }
+            } else {
+                if dst.shape[d] != src.shape[d] {
+                    fail(str(what, ": axis ", d, " must keep its size"));
+                }
+                p.map[d] = d;
+                j += 1;
+            }
+        }
+    } else {
+        if kept == 0 {
+            if dst.rank != 1 || dst.shape[0] != 1 {
+                fail(str(what, ": reducing every axis writes one element"));
+            }
+        } else if dst.rank != kept {
+            fail(str(what, ": the destination needs rank ", kept, ", got ", dst.rank));
+        }
+        var j: i64 = 0;
+        for d in src.rank {
+            if p.mark[d] {
+                p.map[d] = -1;
+            } else {
+                if kept > 0 && dst.shape[j] != src.shape[d] {
+                    fail(str(what, ": axis ", d, " must keep its size"));
+                }
+                p.map[d] = j;
+                j += 1;
+            }
+        }
+    }
+    return p;
+}
+
+// One pass over the source: accumulate into `dst`, which the caller seeded.
+fn accumulate<T>(dst: View<T>&, src: View<T>, p: Plan) {
+    let n = numel(src);
+    for i in n {
+        var rem: i64 = i;
+        var so:  i64 = 0;
+        var dof: i64 = 0;
+        for d in src.rank {
+            let k = src.rank - 1 - d;
+            let x = rem % src.shape[k];
+            rem = rem / src.shape[k];
+            so += x * src.strides[k];
+            if !p.mark[k] { dof += x * dst.strides[p.map[k]]; }
+        }
+        dst.data[dof] += src.data[so];
+    }
+}
+
+// Seed each destination slot from the first element of its region, so `max` and
+// `min` need no "smallest representable value" for a generic T.
+fn seed_regions<T>(dst: View<T>&, src: View<T>, p: Plan) {
+    let n = numel(src);
+    for i in n {
+        var rem:  i64 = i;
+        var so:   i64 = 0;
+        var dof:  i64 = 0;
+        var first: bool = true;
+        for d in src.rank {
+            let k = src.rank - 1 - d;
+            let x = rem % src.shape[k];
+            rem = rem / src.shape[k];
+            so += x * src.strides[k];
+            if p.mark[k] {
+                if x != 0 { first = false; }
+            } else {
+                dof += x * dst.strides[p.map[k]];
+            }
+        }
+        if first { dst.data[dof] = src.data[so]; }
+    }
+}
+
+fn update_max<T>(dst: View<T>&, src: View<T>, p: Plan) {
+    let n = numel(src);
+    for i in n {
+        var rem: i64 = i;
+        var so:  i64 = 0;
+        var dof: i64 = 0;
+        for d in src.rank {
+            let k = src.rank - 1 - d;
+            let x = rem % src.shape[k];
+            rem = rem / src.shape[k];
+            so += x * src.strides[k];
+            if !p.mark[k] { dof += x * dst.strides[p.map[k]]; }
+        }
+        let v = src.data[so];
+        if v > dst.data[dof] { dst.data[dof] = v; }
+    }
+}
+
+fn update_min<T>(dst: View<T>&, src: View<T>, p: Plan) {
+    let n = numel(src);
+    for i in n {
+        var rem: i64 = i;
+        var so:  i64 = 0;
+        var dof: i64 = 0;
+        for d in src.rank {
+            let k = src.rank - 1 - d;
+            let x = rem % src.shape[k];
+            rem = rem / src.shape[k];
+            so += x * src.strides[k];
+            if !p.mark[k] { dof += x * dst.strides[p.map[k]]; }
+        }
+        let v = src.data[so];
+        if v < dst.data[dof] { dst.data[dof] = v; }
+    }
+}
+
+// --- public reductions -------------------------------------------------------
+
+fn sum_into<T>(dst: View<T>&, src: View<T>, axes: const i64[:], keepdims: bool) {
+    let p = plan_reduce(dst, src, axes, keepdims, "sum");
+    fill_into(dst, default<T>());
+    accumulate(dst, src, p);
+}
+
+fn mean_into<T>(dst: View<T>&, src: View<T>, axes: const i64[:], keepdims: bool) {
+    let p = plan_reduce(dst, src, axes, keepdims, "mean");
+    if p.nred == 0 { fail("mean: a reduced axis is empty"); }
+    fill_into(dst, default<T>());
+    accumulate(dst, src, p);
+    let d = p.nred as T;
+    let n = numel(dst);
+    for i in n {
+        let o = at_linear(dst, i);
+        dst.data[o] = dst.data[o] / d;
+    }
+}
+
+fn max_into<T>(dst: View<T>&, src: View<T>, axes: const i64[:], keepdims: bool) {
+    if numel(src) == 0 { fail("max: empty source"); }
+    let p = plan_reduce(dst, src, axes, keepdims, "max");
+    seed_regions(dst, src, p);
+    update_max(dst, src, p);
+}
+
+fn min_into<T>(dst: View<T>&, src: View<T>, axes: const i64[:], keepdims: bool) {
+    if numel(src) == 0 { fail("min: empty source"); }
+    let p = plan_reduce(dst, src, axes, keepdims, "min");
+    seed_regions(dst, src, p);
+    update_min(dst, src, p);
+}
+
+// --- whole-view reductions ---------------------------------------------------
 
 fn sum_all<T>(v: View<T>) -> T {
-    var s = default<T>();
     let n = numel(v);
+    if n == 0 { return default<T>(); }
+    if is_contiguous(v) { return sum_k(v.data[..n]); }
+    var s = default<T>();
     for i in n { s += v.data[at_linear(v, i)]; }
     return s;
 }
@@ -21,6 +226,7 @@ fn sum_all<T>(v: View<T>) -> T {
 fn max_all<T>(v: View<T>) -> T {
     let n = numel(v);
     if n == 0 { fail("max_all: empty view"); }
+    if is_contiguous(v) { return max_k(v.data[..n]); }
     var m = v.data[at_linear(v, 0)];
     for i in 1..n {
         let x = v.data[at_linear(v, i)];
@@ -29,48 +235,49 @@ fn max_all<T>(v: View<T>) -> T {
     return m;
 }
 
+fn min_all<T>(v: View<T>) -> T {
+    let n = numel(v);
+    if n == 0 { fail("min_all: empty view"); }
+    if is_contiguous(v) { return min_k(v.data[..n]); }
+    var m = v.data[at_linear(v, 0)];
+    for i in 1..n {
+        let x = v.data[at_linear(v, i)];
+        if x < m { m = x; }
+    }
+    return m;
+}
+
 fn mean_all<T>(v: View<T>) -> T {
     let n = numel(v);
     if n == 0 { fail("mean_all: empty view"); }
-    return sum_all(v) / n;
+    return sum_all(v) / (n as T);
 }
 
-// dst rank = src rank - 1, with `axis` removed.
+// Logical linear index of the largest element; the first one wins on a tie.
+fn argmax_all<T>(v: View<T>) -> i64 {
+    let n = numel(v);
+    if n == 0 { fail("argmax_all: empty view"); }
+    if is_contiguous(v) { return argmax_k(v.data[..n]); }
+    var best: i64 = 0;
+    var m = v.data[at_linear(v, 0)];
+    for i in 1..n {
+        let x = v.data[at_linear(v, i)];
+        if x > m {
+            m = x;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// --- single-axis forms, kept for call sites that predate the axes slice ------
+
 fn sum_axis_into<T>(dst: View<T>&, src: View<T>, axis: i64) {
-    if axis < 0 || axis >= src.rank { fail("sum_axis: axis out of range"); }
-    if dst.rank != src.rank - 1 { fail("sum_axis: destination rank must be one less"); }
-    var map: i64[MAX_RANK] = [0, 0, 0, 0];
-    var j: i64 = 0;
-    for d in src.rank {
-        if d != axis {
-            if dst.shape[j] != src.shape[d] { fail("sum_axis: destination shape mismatch"); }
-            map[d] = j;
-            j += 1;
-        }
-    }
-    fill_into(dst, default<T>());
-    let n = numel(src);
-    for linear in n {
-        var rem = linear;
-        var so:  i64 = 0;
-        var dof: i64 = 0;
-        for d in src.rank {
-            let k = src.rank - 1 - d;
-            let x = rem % src.shape[k];
-            rem = rem / src.shape[k];
-            so += x * src.strides[k];
-            if k != axis { dof += x * dst.strides[map[k]]; }
-        }
-        dst.data[dof] += src.data[so];
-    }
+    var ax: i64[1] = [axis];
+    sum_into(dst, src, ax[..], false);
 }
 
 fn mean_axis_into<T>(dst: View<T>&, src: View<T>, axis: i64) {
-    sum_axis_into(dst, src, axis);
-    let d = src.shape[axis];
-    let n = numel(dst);
-    for i in n {
-        let off = at_linear(dst, i);
-        dst.data[off] = dst.data[off] / d;
-    }
+    var ax: i64[1] = [axis];
+    mean_into(dst, src, ax[..], false);
 }
