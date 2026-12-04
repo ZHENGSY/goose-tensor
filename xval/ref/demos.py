@@ -130,11 +130,83 @@ def ggml_case():
     return e
 
 
+def tinygrad_case():
+    """The two README fragments, recomputed from the same literals."""
+    three = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    A = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=np.float32)
+    B = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [1.0, 1.0, 0.0]], dtype=np.float32)
+    e = {}
+    for i in range(3):
+        e["tg_add1_%d" % i] = three[i] + 1.0
+
+    # (a.reshape(N,1,N) * b.T.reshape(1,N,N)).sum(axis=2), with N = 3.
+    bcast = (A.reshape(3, 1, 3) * B.T.reshape(1, 3, 3)).sum(axis=2)
+    direct = A @ B
+    for i in range(3):
+        for j in range(3):
+            e["tg_bcast_mm_%d_%d" % (i, j)] = bcast[i, j]
+            e["tg_direct_mm_%d_%d" % (i, j)] = direct[i, j]
+
+    # x.flatten(1).dot(l1).relu().dot(l2)
+    X = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+                 dtype=np.float32).reshape(2, 2, 2)
+    L1 = np.array([[0.5, -0.25, 0.125], [0.25, 0.5, -0.125],
+                   [-0.5, 0.125, 0.25], [0.125, -0.5, 0.5]], dtype=np.float32)
+    L2 = np.array([[1.0, 0.0, -1.0], [0.5, 0.5, 0.5], [-0.5, 0.25, 0.0]],
+                  dtype=np.float32)
+    h = np.maximum(X.reshape(2, 4) @ L1, 0.0)
+    y = h @ L2
+    for i in range(2):
+        for j in range(3):
+            e["tg_linear_%d_%d" % (i, j)] = y[i, j]
+    return e
+
+
+def xtensor_case():
+    """The README's three examples, at the shapes it shows."""
+    e = {}
+    arr1 = np.array([[1.0, 2.0, 3.0], [2.0, 5.0, 7.0], [2.0, 5.0, 7.0]], dtype=np.float32)
+    arr2 = np.array([5.0, 6.0, 7.0], dtype=np.float32)
+    res = arr1[1] + arr2                      # README: {7, 11, 14}
+    for j in range(3):
+        e["xt_view_add_%d" % j] = res[j]
+
+    nine = np.arange(1.0, 10.0, dtype=np.float32).reshape(3, 3)
+    for i in range(3):
+        for j in range(3):
+            e["xt_reshape_%d_%d" % (i, j)] = nine[i, j]
+
+    lhs = np.arange(1.0, 9.0, dtype=np.float32).reshape(4, 2, 1)
+    rhs = np.arange(1.0, 7.0, dtype=np.float32).reshape(2, 3)
+    s3 = lhs + rhs                            # (4,2,3)
+    for i in range(4):
+        for j in range(2):
+            for k in range(3):
+                e["xt_bcast_%d_%d_%d" % (i, j, k)] = s3[i, j, k]
+
+    # The tail-alignment rule: (2,) reaches (4,2) but not (2,3). numpy raises on
+    # the second, which is the same answer the library's predicate gives.
+    two = np.arange(2.0, dtype=np.float32)
+    try:
+        np.broadcast_shapes(two.shape, (2, 3))
+        e["xt_bcast_rejects_2_to_23"] = 0.0
+    except ValueError:
+        e["xt_bcast_rejects_2_to_23"] = 1.0
+    try:
+        np.broadcast_shapes(two.shape, (4, 2))
+        e["xt_bcast_accepts_2_to_42"] = 1.0
+    except ValueError:
+        e["xt_bcast_accepts_2_to_42"] = 0.0
+    return e
+
+
 DEMOS = [
     ("broadcast", "xval/demos/broadcast.goose", broadcast_case),
     ("eigen", "xval/demos/eigen.goose", eigen_case),
     ("attention", "xval/demos/attention.goose", attention_case),
     ("ggml", "xval/demos/ggml.goose", ggml_case),
+    ("tinygrad", "xval/demos/tinygrad.goose", tinygrad_case),
+    ("xtensor", "xval/demos/xtensor.goose", xtensor_case),
 ]
 
 
@@ -163,7 +235,7 @@ def _run(rel_path):
 
 
 def run(check, close, diff, documented):
-    print("== ported demos (numpy, eigen, pytorch, ggml) ==")
+    print("== ported demos (numpy, eigen, pytorch, ggml, tinygrad, xtensor) ==")
     for name, path, build in DEMOS:
         got, err = _run(path)
         if got is None:

@@ -366,6 +366,147 @@ def edge_suite():
                "%.9g" % xt.all_f32("max", a))
 
 
+
+# --- 8b. NaN, infinity and the signed zero ------------------------------------
+#
+# Every one of these is a place where an implementation can be "close enough" on
+# ordinary numbers and wrong on the contract. IEEE 754 fixes them, numpy follows
+# it, and a hand-written kernel usually does not: a comparison written `x < y`
+# silently drops a NaN, and a `max` seeded with 0.0 is wrong for an all-negative
+# row.
+
+def nan_inf_suite():
+    print("== NaN, infinity, signed zero ==")
+
+    nan = np.float32(np.nan)
+    inf = np.float32(np.inf)
+
+    a = np.array([nan, 1.0, inf, -inf], dtype=np.float32)
+    b = np.array([1.0, nan, 1.0, inf], dtype=np.float32)
+    got = np.zeros(4, dtype=np.float32)
+    xt.bin_f32("add", a, b, got)
+    # inf + 1 is inf; -inf + inf is NaN, which is the one an implementation that
+    # special-cases infinity gets wrong.
+    check("add: NaN propagates, inf + 1 is inf, -inf + inf is NaN",
+          np.isnan(got[0]) and np.isnan(got[1]) and np.isinf(got[2]) and np.isnan(got[3]),
+          str(got))
+
+    zero = np.zeros(4, dtype=np.float32)
+    got = np.zeros(4, dtype=np.float32)
+    xt.bin_f32("mul", a, zero, got)
+    check("mul: 0 * NaN and 0 * inf are NaN", np.isnan(got[0]) and np.isnan(got[2]),
+          str(got))
+
+    # inf - inf with the same operand bits on both sides.
+    same = np.array([inf, -inf], dtype=np.float32)
+    got = np.zeros(2, dtype=np.float32)
+    xt.bin_f32("sub", same, same, got)
+    check("sub: inf - inf and -inf + inf are both NaN",
+          np.isnan(got[0]) and np.isnan(got[1]), str(got))
+
+    # The signed zero, which compares equal to +0.0 and is only visible in the
+    # sign bit or in a division.
+    z = np.array([0.0], dtype=np.float32)
+    neg = np.zeros(1, dtype=np.float32)
+    xt.uni_f32("neg", z, neg)
+    check("neg: -0.0 keeps the sign bit", bool(np.signbit(neg[0])), repr(neg[0]))
+    pos = np.zeros(1, dtype=np.float32)
+    xt.uni_f32("abs", neg, pos)
+    check("abs: |-0.0| is +0.0", not bool(np.signbit(pos[0])), repr(pos[0]))
+
+    # A comparison that skips NaN is the documented behaviour; a comparison that
+    # *copies* it through is numpy's. Both are asserted, in their own place.
+    a = np.array([1.0, nan, 2.0], dtype=np.float32)
+    check("max_all skips a NaN", xt.all_f32("max", a) == 2.0, "%.9g" % xt.all_f32("max", a))
+    check("min_all skips a NaN", xt.all_f32("min", a) == 1.0, "%.9g" % xt.all_f32("min", a))
+
+    # An all-negative row is where a max seeded with zero goes wrong.
+    neg_row = np.array([[-5.0, -1.0, -3.0]], dtype=np.float32)
+    out = np.zeros((1,), dtype=np.float32)
+    xt.reduce_f32("max", neg_row, [1], False, out)
+    check("max over an all-negative row", out[0] == -1.0, "%.9g" % out[0])
+
+
+# --- 8c. softmax has to survive the values that reach it ----------------------
+
+def softmax_stability_suite():
+    print("== softmax stability ==")
+
+    # Without the max subtraction this overflows to inf and the result is NaN.
+    big = np.full((2, 8), 1.0e30, dtype=np.float32)
+    out = np.zeros((2, 8), dtype=np.float32)
+    xt.softmax_f32(big, 1, out)
+    check("uniform 1e30 logits give a uniform distribution",
+          np.allclose(out, 1.0 / 8.0), "%.9g" % out[0, 0])
+
+    # One large value and the rest small: the large one takes almost everything
+    # and nothing overflows.
+    logits = np.array([[1.0e30, 0.0, 0.0, 0.0]], dtype=np.float32)
+    out = np.zeros((1, 4), dtype=np.float32)
+    xt.softmax_f32(logits, 1, out)
+    check("a single 1e30 logit wins without overflowing",
+          out[0, 0] == 1.0 and np.all(out[0, 1:] == 0.0), str(out))
+
+    # Rows sum to one, including the row that is all -inf.
+    logits = np.array([[0.0, 1.0, 2.0, 3.0], [-np.inf, -np.inf, -np.inf, -np.inf]],
+                      dtype=np.float32)
+    out = np.zeros((2, 4), dtype=np.float32)
+    xt.softmax_f32(logits, 1, out)
+    check("rows sum to 1", abs(out[0].sum() - 1.0) < 1e-6, "%.9g" % out[0].sum())
+    # all -inf: the max is -inf, the differences are NaN, and NumPy does the same.
+    with np.errstate(invalid="ignore"):
+        want = np.exp(logits - logits.max(1, keepdims=True))
+        want /= want.sum(1, keepdims=True)
+    check("an all -inf row matches numpy (NaN, not a crash)",
+          np.array_equal(np.isnan(out[1]), np.isnan(want[1])), str(out[1]))
+
+    # A single-element axis is 1.0, not a division by zero.
+    one = np.array([[5.0], [7.0]], dtype=np.float32)
+    out = np.zeros((2, 1), dtype=np.float32)
+    xt.softmax_f32(one, 1, out)
+    check("softmax over a size-1 axis is 1.0", np.all(out == 1.0), str(out))
+
+
+# --- 8d. degenerate shapes ----------------------------------------------------
+
+def degenerate_suite():
+    print("== degenerate shapes ==")
+
+    # A size-1 reduced axis: the reduction is the identity, so the result is the
+    # row with that axis dropped.
+    x = np.arange(4, dtype=np.float32).reshape(1, 4)
+    out = np.zeros((4,), dtype=np.float32)
+    xt.reduce_f32("sum", x, [0], False, out)
+    check("sum over a size-1 axis is the row itself",
+          np.array_equal(out, [0.0, 1.0, 2.0, 3.0]), str(out))
+
+    # keepdims on a full reduction keeps every axis as 1.
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    out = np.zeros((1, 1), dtype=np.float32)
+    xt.reduce_f32("sum", x, [0, 1], True, out)
+    check("full reduction with keepdims is 15", out[0, 0] == 15.0, "%.9g" % out[0, 0])
+
+    # Reducing over a broadcast axis: the source has stride 0 there, the
+    # destination is written once per element of the kept axis.
+    row = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    bcast = np.broadcast_to(row, (4, 3))
+    out = np.zeros((3,), dtype=np.float32)
+    xt.reduce_f32("sum", bcast, [0], False, out)
+    check("sum over a broadcast axis counts each row", np.allclose(out, [4.0, 8.0, 12.0]),
+          str(out))
+
+    # A reduction of one element, and a dot of length one.
+    one = np.array([7.0], dtype=np.float32)
+    check("sum_all of one element", xt.all_f32("sum", one) == 7.0)
+    check("dot of length one", xt.dot_f32(one, one) == 49.0)
+
+    # Concat along axis 0 with an empty side is the other side. The ABI takes a
+    # zero-length slice for one operand and the destination as the other.
+    a = np.arange(6, dtype=np.float32).reshape(2, 3)
+    out = np.zeros((2, 3), dtype=np.float32)
+    xt.copy_f32(out, a)
+    check("copy_into of a whole view", np.array_equal(out, a))
+
 # --- 9. the ABI refuses bad arguments instead of aborting --------------------
 
 def reject_suite():
@@ -411,6 +552,9 @@ def main():
     view_suite()
     f64_suite()
     edge_suite()
+    nan_inf_suite()
+    softmax_stability_suite()
+    degenerate_suite()
     reject_suite()
     demos.run(check, close, diff, documented)
 

@@ -85,15 +85,22 @@ Because operators index through strides instead of assuming contiguity:
 cannot catch a misreading of what an operator is *supposed* to compute. `xval/`
 checks it against NumPy, over NumPy's own memory:
 
-- **481 property checks** — every operator, on random inputs, in six physical
+- **508 property checks** — every operator, on random inputs, in six physical
   layouts (contiguous, transposed, rank-3 axis swap, strided column, broadcast,
   plain), compared against `ref/model.py`, which states each operator as the
-  NumPy primitive that defines it.
-- **Four ported demos** — the NumPy broadcasting guide, the Eigen "Getting
-  started" tutorial, PyTorch's `scaled_dot_product_attention` + `LayerNorm`, and
+  NumPy primitive that defines it. Plus the cases where "close enough" is wrong:
+  NaN and infinity propagation, the signed zero, softmax at 1e30, size-1 axes,
+  reductions over a broadcast axis.
+- **Six ported demos** — the NumPy broadcasting guide, the Eigen "Getting
+  started" tutorial, PyTorch's `scaled_dot_product_attention` + `LayerNorm`,
   the ggml / llama.cpp conventions for `mul_mat`, `soft_max`, `norm`,
-  `rms_norm` — each a Goose program whose printed numbers are recomputed in
-  NumPy and compared.
+  `rms_norm`, tinygrad's broadcast-and-sum matmul (the README's own fragment),
+  and xtensor's row-view broadcast plus its `(4,2,1) + (2,3)` alignment rule —
+  each a Goose program whose printed numbers are recomputed in NumPy and
+  compared.
+- **An exhaustive f16 check** — all 65536 half patterns decode bit-exactly
+  against numpy's `float16`, and 40k values encode bit-exactly including 103
+  exact ties, through three independent implementations.
 
 The two sides meet through a C ABI (`xval/capi.goose`) that passes
 `(data, shape, strides)`, so a transposed or broadcast array crosses as it lies

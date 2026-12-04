@@ -25,7 +25,7 @@ states each operator as the NumPy primitive that *defines* it -- `np.sum` over a
 axis tuple, `np.clip`, max-shifted softmax, `np.matmul` -- and never looks at the
 Goose source.
 
-**Ported demos** (`ref/demos.py`, `demos/*.goose`). Four programs, each a port of
+**Ported demos** (`ref/demos.py`, `demos/*.goose`). Six programs, each a port of
 a published example, executed with `goose run`, with every number they print
 compared against the same computation in NumPy:
 
@@ -35,6 +35,8 @@ compared against the same computation in NumPy:
 | `demos/eigen.goose` | Eigen, *Getting started*: `m1*m2`, `transpose()`, `colwise().sum()`, `rowwise().maxCoeff()`, `m*v` |
 | `demos/attention.goose` | PyTorch, `scaled_dot_product_attention` and `nn.LayerNorm` (biased variance, eps inside the root) |
 | `demos/ggml.goose` | ggml / llama.cpp: `ggml_mul_mat` layout, `ggml_soft_max`, `ggml_norm`, `ggml_rms_norm` |
+| `demos/tinygrad.goose` | tinygrad README: `(a.reshape(N,1,N) * b.T.reshape(1,N,N)).sum(axis=2)` as a matmul, and the `LinearNet` forward pass |
+| `demos/xtensor.goose` | xtensor README: `xt::view(arr1,1) + arr2`, `reshape({3,3})`, and the `(4,2,1) + (2,3)` alignment rule |
 
 The inputs are written twice on purpose -- once in the Goose program, once in
 `ref/demos.py`. A shared input file would turn one typo into two matching typos,
