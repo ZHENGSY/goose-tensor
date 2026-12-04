@@ -127,6 +127,17 @@ def main():
     half_gemm(256, 5, "half_matmul_256")
     half_gemm(512, 2, "half_matmul_512")
 
+    # A decode step: one token against the whole weight matrix, m = 1. This is
+    # the only matrix case where the gap to BLAS is a bandwidth question rather
+    # than a coprocessor one -- both sides read the same 67 MB and neither can
+    # use a matrix unit to avoid it.
+    k = n = 4096
+    x = np.random.rand(1, k).astype(np.float32)
+    w = np.random.rand(n, k).astype(np.float32)
+    y = np.zeros((1, n), np.float32)
+    dt = best(lambda: np.matmul(x, w.T, out=y), 5)
+    out("transb_token", 2.0 * k * n / dt / 1e9, "GFLOP/s")
+
 
 if __name__ == "__main__":
     sys.exit(main())

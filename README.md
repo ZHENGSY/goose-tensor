@@ -130,7 +130,11 @@ count forced to one:
 | `half_dot` | 1M × 20 | 25.4 GB/s | 3.1 GB/s | 8.2x |
 | `half_matmul_transb_into` | 256³ × 5 | 10.5 GFLOP/s | 1097.4 GFLOP/s | 0.01x |
 
-Two things to read carefully.
+Three things to read carefully.
+
+**Measure on a quiet machine.** A run taken while another build is executing
+reads up to a third low on the bandwidth-bound rows (82.8 GB/s for `add` against
+120.4 idle). The numbers below are the best of three runs.
 
 **Use `goose build`, not `goose run`, for numbers.** `goose run` compiles in
 process with TinyCC, which does not vectorise: the same contiguous `add` measures
@@ -243,7 +247,9 @@ The design was gated on compiler facts, each a file in `spike/`:
   calling `mt::matmul_into` concurrently would mix their blocks. One at a time.
 - **AVX2 is chosen at run time, AVX-512 is not used.** An x86 build carries both
   the SSE2 and the AVX2 kernel; the first call to any operator asks cpuid once.
-- **No f16/bf16** and no dtype promotion. `T` is the buffer's element type.
+- **f16 is storage, not an element type.** Weights live in `View<u16>` and every
+  operator converts to f32, so there is no `f16` arithmetic and no implicit
+  promotion; bf16 is not implemented. `T` is the buffer's element type.
 - **No negative strides** and no arbitrary axis permutation beyond `permute`.
 - **`bmm` is a reference loop**, not a blocked kernel; it exists for correctness
   and for shapes that do not fit `matmul_transb`.
@@ -252,6 +258,17 @@ The design was gated on compiler facts, each a file in `spike/`:
 - **No sort, no gather/scatter, no FFT.** Out of scope for v0.2.
 - Next: a C/BLAS kernel backend behind `kernels.goose`, a blocked `matmul_flat`,
   and f16 weights fed straight to the matrix kernels.
+
+## When to use this
+
+The measured split is stark and decides most cases: elementwise and reduction
+work is **at NumPy parity** (0.98-1.17x), while a GEMM is **50-70x behind** a BLAS
+that reaches a matrix coprocessor. So this library is the right choice unless
+your profile is dominated by large matrix products.
+
+[docs/when-to-use.md](docs/when-to-use.md) is the long form: the six-case
+decision table, what a C/C++ wrapper does and does not buy, where to put the
+seam if you wrap (at the kernel, not the type), and the checklist.
 
 ## Where this sits
 

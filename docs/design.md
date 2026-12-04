@@ -146,8 +146,9 @@ kernels.
   backwards) and are not needed for transpose or broadcast.
 - **Arbitrary axis permutation beyond `permute`.** `permute` takes a full order,
   so a general permutation is a view; there is no axis-reversal or roll.
-- **f16/bf16 and dtype promotion.** `T` is the buffer's element type; mixed
-  arithmetic is not implicit.
+- **bf16, and dtype promotion.** f16 arrived later as a *storage* type (§14):
+  `T` is still the buffer's element type, and mixed arithmetic is still not
+  implicit.
 - **Threads and a BLAS backend.** `kernels.goose` is the seam. Until one exists,
   the matmul rates in §13 are the honest numbers.
 - **A C ABI.** A host binding should wrap views, not the view layer itself.
