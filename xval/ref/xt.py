@@ -23,6 +23,13 @@ BUILD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _lib_path():
+    """The built library; XT_LIB=soft picks the one with the f16 fallback."""
+    if os.environ.get("XT_LIB") == "soft":
+        for pat in ("libxt_soft.dylib", "libxt_soft.so"):
+            hit = os.path.join(BUILD, pat)
+            if os.path.exists(hit):
+                return hit
+        raise SystemExit("ref/xt.py: XT_LIB=soft but no software build; run `sh xval/run.sh`")
     for pat in ("libxt.dylib", "libxt.so"):
         hit = os.path.join(BUILD, pat)
         if os.path.exists(hit):

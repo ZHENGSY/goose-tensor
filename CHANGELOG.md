@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.0
+
+f16 as a storage type, and the measurements redone.
+
+### Added
+
+- `tensor/half.goose`: half precision as a *storage* type. `View<u16>` holds the
+  weights and the operators convert to f32 and accumulate in f32 -- Goose has no
+  f16 and no bitcast, and a generic operator over a half would convert per access
+  anyway. `half_decode_into`, `half_encode_into`, `half_dot`,
+  `half_matmul_transb_into` (the `(out, in)` GGUF layout, no decoded copy).
+- Three implementations of the conversion, all checked bit for bit against
+  numpy's `float16` over all 65536 patterns: `_Float16` (`fcvt`) for clang and
+  gcc, an integer fallback for TinyCC, and the Goose reference.
+- `xval/ref/half.py`, and a second shared-library build with `-DTS_FORCE_SOFT` so
+  the fallback is tested rather than assumed.
+- `bench/`: `run.sh` (clang build, best of five), `ref.py` (the same cases in
+  NumPy), `compare.py`. Ten cases now report a goose/numpy ratio.
+
+### Changed
+
+- **Every performance number in this repository was wrong and is now measured
+  with `goose build`.** `goose run` compiles in process with TinyCC, which does
+  not vectorise: contiguous `add` measured 4.3 GB/s there and 112.7 with clang.
+  The old README table said 7.3-8.1 GB/s and attributed it to bounds checks.
+- `softmax_into` gained a contiguous-region path: 3.8 -> 11.2 GB/s (20 bytes per
+  element), now at parity with NumPy.
+- `sum_into` / `max_into` / `min_into` gained a last-axis path that runs one flat
+  kernel per row instead of a coordinate walk per element: 1.3 -> 22.7 GB/s for
+  `sum`.
+- `sum_k`, `max_k`, `min_k` use four accumulators with a fixed tree: the single
+  dependency chain was the limit, not the bounds checks.
+- `tensor.build` with `c_headers`, for the f16 conversion.
+
+### Fixed
+
+- `f32_to_half` dropped the sign of `-0.0` (it compares equal to `0.0`).
+- The f16 preprocessor guard tested `__SIZEOF_FLOAT16__`, which clang does not
+  define, so every build silently took the 5x-slower software path and the
+  `_Float16` branch was never executed by any test.
+
 All notable changes to this package. The API is destination-passing and
 pre-1.0: a minor version may rename or reshape functions, and `docs/api.md` is
 the reference for the current surface.

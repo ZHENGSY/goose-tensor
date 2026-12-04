@@ -293,23 +293,127 @@ to repeat it.
 
 ## 13. Measurements
 
-`goose run bench/tensor_bench.goose`, Apple M3 Pro, `goose v2026.4`, default
-build, single thread:
+`sh bench/run.sh` builds with clang, runs each case five times and keeps the
+best, and prints the same cases from NumPy beside it. Apple M3 Pro,
+`goose v2026.4`, single thread, `-O2`:
 
-| path | shape | result |
+| path | shape | goose | numpy | ratio |
+|---|---|---|---|---|
+| `add_into`, contiguous | 1M f32 × 20 | 112.7 GB/s | 119.1 GB/s | 0.95x |
+| `add_into`, broadcast bias | 1024×1024 × 5 | 108.7 GB/s | 101.9 GB/s | 1.07x |
+| `sum_into`, last axis | 1024×1024 × 10 | 22.7 GB/s | 33.3 GB/s | 0.68x |
+| `dot` | 1M f32 × 20 | 42.8 GB/s | 634.7 GB/s | 0.07x |
+| `softmax_into` (5 passes) | 256×256 × 10 | 11.2 GB/s | 11.2 GB/s | 1.01x |
+| `matmul_transb_into` | 256³ × 5 | 18.9 GFLOP/s | 1110 GFLOP/s | 0.02x |
+| `matmul_into` | 256³ × 5 | 9.2 GFLOP/s | 1270 GFLOP/s | 0.01x |
+| `half_decode_into` | 1M × 20 | 123.0 GB/s | 122.4 GB/s | 1.01x |
+| `half_dot` | 1M × 20 | 24.7 GB/s | 3.1 GB/s | 7.9x |
+| `half_matmul_transb_into` | 256³ × 5 | 10.3 GFLOP/s | 1092 GFLOP/s | 0.01x |
+
+### Read the build, not the run
+
+These numbers are an order of magnitude higher than the ones this document
+carried before v0.4.0, and nothing about the code changed to get there. `goose
+run` compiles the program in process with TinyCC, which does not vectorise; the
+same contiguous `add` measures 4.3 GB/s there against 112 from a clang build.
+Every earlier measurement in this file was taken the wrong way. `bench/run.sh`
+now uses `goose build` and says so in its first paragraph, because a benchmark
+has to measure the code a user ships.
+
+The lesson generalises: `goose run` is for correctness, `goose build` is for
+performance, and a number without the build mode beside it means nothing.
+
+### Where the remaining gaps are
+
+The elementwise rows are at parity with NumPy, which is where a single core
+should be: `add` moves 12 bytes per element and both implementations saturate
+the same bandwidth.
+
+`dot` is 15x down because NumPy's is BLAS `sdot`, and Apple's BLAS on an M-series
+core dispatches to AMX. `matmul` is the same story, more so: Accelerate reaches
+1.3 TFLOP/s on a single core through the matrix coprocessor, which a NEON loop
+cannot address. Against the NEON FMA peak instead -- four lanes, two flops, about
+3.5 GHz, so ~28 GFLOP/s -- `matmul_transb_into` is at 63% and `matmul_into` at
+33%. The gap between those two is the layout: `b` stored `(k, n)` is read down
+its columns, and each cache line then yields 16 useful bytes instead of 64.
+
+`sum_into` at 0.68x is the one row that is neither at parity nor explained by a
+coprocessor. The four-accumulator split removed the dependency chain (6.0 ->
+22.7 GB/s) but the rows are 4 KB, and the per-row call and slice are still
+visible at that length.
+
+`half_dot` at 7.9x the other way is not a win worth bragging about: NumPy has no
+BLAS path for `float16`, so it decodes and multiplies in a generic loop.
+
+### What a C backend would and would not buy
+
+That estimate is worth stating because it shaped the design. `kernels.goose` was
+written as a seam -- `checkfree`, flat signatures, no views -- on the assumption
+that a hand-written vector kernel would be several times faster. It is not:
+clang vectorises the same loops to within noise of a hand-written NEON version
+(`add` 112 vs 112), and bounds checks were never the problem (5% on `add`, and
+`--no-bce` is *slower* on matmul, because it also removes the checks that let the
+vectoriser assume alignment). The kernel layer is still worth having for the
+replaceability, but not for a performance multiplier it does not have.
+
+The one place C does pay is f16: a `_Float16` conversion is one `fcvt`, and
+Goose has no way to express it. See section 14.
+
+## 14. f16 as a storage type
+
+A half cannot be an element type here, and the reason is not laziness.
+
+`View<T>` is generic, and a half would need `T = f16`. Goose has no f16, and
+`as` is a numeric conversion, so there is no way to reinterpret the bits of a
+`u16` as a float. A generic operator over a half would have to convert every
+element on every access anyway, which is exactly the cost of not having the type.
+
+So a half is *storage*: the weights live in `View<u16>` -- the same shape and
+stride machinery, two bytes per element, broadcast and transpose included -- and
+the operators that touch them convert to f32 and accumulate in f32. This is what
+ggml does with `ggml_fp16_t` and llama.cpp with its quantised blocks, for the
+same reason: a half adder would be slower and less accurate than converting.
+
+Three implementations of the conversion exist, and that is deliberate:
+
+| where | what | when |
 |---|---|---|
-| `add_into`, contiguous | 1M f32 × 20 | 7.3–8.1 GB/s |
-| `add_into`, broadcast bias | 1024×1024 × 5 | 7.7–8.2 GB/s |
-| `matmul_transb_into` | 256³ × 5 | 1.42–1.46 GFLOP/s |
-| `matmul_into` (four columns) | 256³ × 5 | 1.09–1.11 GFLOP/s |
-| `matmul_into` (plain dot) | 256³ × 5 | 0.46 GFLOP/s |
-| `matmul_into` (rank-1 update) | 256³ × 5 | 0.62 GFLOP/s |
-| `softmax_into` | 256×256 × 10 | 0.75–0.76 GB/s |
+| `half.h`, `_Float16` | one `fcvt` per element | `goose build`, clang or gcc |
+| `half.h`, integer fallback | shift and rebias, exact | TinyCC, or `-DTS_FORCE_SOFT` |
+| `half.goose` | the same, in Goose | the reference, and no C compiler |
 
-Ranges are across repeated runs on the same machine.
+`xval/half.py` compares all three against numpy's `float16` over all 65536 half
+patterns in the decode direction and 40k values in the encode direction, bit for
+bit, NaN compared as a class. They agree, so "faster" cannot quietly mean
+"different".
 
-The elementwise rates are memory-bound and near what one core can stream. The
-matmul rate is compute-bound and scalar: about 0.4 flops per cycle at 3.5 GHz,
-which is what a bounds-checked generic loop without FMA or SIMD achieves. That is
-the gap a C/BLAS kernel backend would close, and the reason `kernels.goose` is a
-separate file with `checkfree` signatures rather than loops inlined in `ops`.
+### What went wrong on the way, twice
+
+Both of these are worth recording because both were silent.
+
+**The preprocessor condition selected the slow path on every build.** The guard
+was `!defined(__SIZEOF_FLOAT16__)`, which clang does not define -- it defines
+`__FLT16_MANT_DIG__` and the other limits. So every build took the software
+fallback, correctly and at 10 GB/s, while the `_Float16` branch sat unexecuted
+and untested. The cross-validation passed the whole time, because the software
+path is right. A feature branch behind a preprocessor condition is only tested
+when the condition is right; there is no other way to notice.
+
+**`goose run` would have converted wrongly and said nothing.** TinyCC has no
+`_Float16`; it does not reject the token, it treats the union member as something
+else and returns the bit pattern. The first version relied on `#error` to catch
+that, which made every program importing the package fail to build under `goose
+run`, f16 or not. The integer fallback is the fix: correct everywhere, 5x slower
+where there is no `fcvt`, and selected at compile time rather than guessed at
+runtime.
+
+### What f16 costs and buys
+
+`half_matmul_transb_into` runs at 10.3 GFLOP/s against 18.9 for the f32 form: the
+weights are half the bytes, but every one of them needs a conversion before it
+can multiply, and a conversion costs more than the multiply it feeds. So f16
+weights are a *bandwidth* trade, not a compute one -- worth it when the weights
+do not fit in cache and the product is memory-bound, a loss when they do. The
+honest summary is that this layer removes the *storage* cost of f16 and not the
+*arithmetic* cost, which is the right half of the problem for a library that
+cannot allocate a decoded copy of the weights.

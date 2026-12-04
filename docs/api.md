@@ -207,6 +207,42 @@ destination while summing, then normalise. Three passes over the region, one
 scalar of state, no temporary buffer. `dst` must not alias `src`. An empty axis
 aborts.
 
+## half.goose
+
+f16 as a storage format, f32 as the compute type.
+
+```goose
+half_to_f32(h: u16) -> f32              // the reference, in Goose
+f32_to_half(x: f32) -> u16              // nearest, ties to even
+
+half_decode_into(dst&, src)             // f32 <- u16
+half_encode_into(dst&, src)             // u16 <- f32
+half_dot(a, b) -> f32                   // halves, accumulated in f32
+half_matmul_transb_into(dst&, a, b)     // (m,n) f32 = (m,k) f32 @ (n,k)^T halves
+```
+
+A half is not an element type. `View<T>` would need `T = f16`, Goose has no f16,
+and `as` converts numerically rather than reinterpreting bits -- so there is no
+way to read a `u16` as a float in Goose at all. Storage is therefore `View<u16>`,
+which keeps shape, stride, broadcast and transpose, and every operator that
+touches halves converts to f32 and accumulates in f32. This is the same trade
+ggml makes with `ggml_fp16_t`: a half adder would be slower *and* less accurate
+than converting.
+
+`half_matmul_transb_into` takes `(n, k)` halves, the GGUF weight layout, and
+makes no decoded copy of the weights -- which is the point of storing them as
+halves.
+
+The two operators take the C conversion (`_Float16`, one `fcvt`); `half_to_f32`
+and `f32_to_half` are the same conversion written in Goose, and are what a target
+without a C compiler should call. All three agree bit for bit and are checked
+against numpy's `float16` over every one of the 65536 patterns; see
+[xval.md](xval.md).
+
+`goose run` builds with TinyCC, which has no `_Float16`; the C falls back to the
+same conversion in integer arithmetic, correct and about 5x slower. Build with
+`goose build` for speed.
+
 ## buffer.goose
 
 ```goose
@@ -220,9 +256,9 @@ filled(b&, dims, value)      // reserve + fill value
 buffer_numel(b&) -> i64      // b.data.len
 ```
 
-A `Buffer` cannot be copied or returned from a function, because a growable may
-only be borrowed through a named variable. Declare it where it lives and pass it
-by reference:
+A `Buffer` may be returned from a function and nested inside another struct
+(spike 09 and 10 verify both). Pass it by reference when the callee is meant to
+grow the caller's storage, which is also how a loop reuses one allocation:
 
 ```goose
 var w = tensor::buffer<f32>();

@@ -8,9 +8,9 @@ caller-provided destination. The library never allocates and never frees; the on
 owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
 `reserve` call.
 
-Status: **v0.3.0**, 118 unit checks, 481 cross-checks against NumPy,
-benchmarked. Single-threaded, scalar kernels — see
-[Performance](#performance) for what that means in numbers.
+Status: **v0.4.0**, 131 unit checks, 481 cross-checks plus an exhaustive f16
+check against NumPy, benchmarked against NumPy in both [columns](#performance).
+Single-threaded, no BLAS.
 
 ```goose
 import std;
@@ -38,9 +38,10 @@ tensor::zeros(buf, [rows, cols]);
 var v = tensor::view(buf);
 ```
 
-Run `sh tests/run.sh` for the typecheck, 118 unit checks and the example;
+Run `sh tests/run.sh` for the typecheck, 131 unit checks and the example;
 `sh xval/run.sh` cross-validates the operators against NumPy
-([Cross-validation](#cross-validation)).
+([Cross-validation](#cross-validation)); `sh bench/run.sh` measures against NumPy
+([Performance](#performance)).
 `docs/api.md` is the reference: every function, its preconditions and its cost.
 
 ## Why there is no `Tensor<T, [N]>`
@@ -103,25 +104,57 @@ asserted rather than papered over: see [docs/xval.md](docs/xval.md).
 
 ## Performance
 
-Measured with `goose run bench/tensor_bench.goose`, Apple M3 Pro, single thread,
-`goose v2026.4`, default build:
+`sh bench/run.sh`, Apple M3 Pro, single thread, clang `-O2`. The NumPy column is
+the same shapes, same byte accounting, same best-of-five, with the BLAS thread
+count forced to one:
 
-| path | shape | result |
-|---|---|---|
-| `add_into`, contiguous | 1M f32 × 20 | 7.3–8.1 GB/s |
-| `add_into`, broadcast bias | 1024×1024 × 5 | 7.7–8.2 GB/s |
-| `matmul_transb_into` | 256×256×256 × 5 | 1.42–1.46 GFLOP/s |
-| `matmul_into` | 256×256×256 × 5 | 1.09–1.11 GFLOP/s |
-| `softmax_into` | 256×256 × 10 | 0.75–0.76 GB/s |
+| path | shape | goose | numpy | ratio |
+|---|---|---|---|---|
+| `add_into` | 1M f32 × 20 | 112.7 GB/s | 119.1 GB/s | 0.95x |
+| `add_into`, broadcast bias | 1024×1024 × 5 | 108.7 GB/s | 101.9 GB/s | 1.07x |
+| `sum_into`, last axis | 1024×1024 × 10 | 22.7 GB/s | 33.3 GB/s | 0.68x |
+| `dot` | 1M f32 × 20 | 42.8 GB/s | 634.7 GB/s | 0.07x |
+| `softmax_into` | 256×256 × 10 | 11.2 GB/s | 11.2 GB/s | 1.01x |
+| `matmul_transb_into` | 256³ × 5 | 18.9 GFLOP/s | 1110 GFLOP/s | 0.02x |
+| `matmul_into` | 256³ × 5 | 9.2 GFLOP/s | 1270 GFLOP/s | 0.01x |
+| `half_decode_into` | 1M × 20 | 123.0 GB/s | 122.4 GB/s | 1.01x |
+| `half_dot` | 1M × 20 | 24.7 GB/s | 3.1 GB/s | 7.9x |
+| `half_matmul_transb_into` | 256³ × 5 | 10.3 GFLOP/s | 1092 GFLOP/s | 0.01x |
 
-The broadcast row matters: before the run split (see
-[design.md](docs/design.md#9-the-run-split)) a bias add measured 0.16 GB/s,
-because the strided path computed six integer divisions per element. Splitting
-the last axis into runs and handing each run to the flat kernel closed the gap.
+Two things to read carefully.
 
-These are scalar kernels: no BLAS, no threads, no explicit SIMD. A 256³ f32
-matmul at 1.4 GFLOP/s is the honest number for a no-allocator library that has
-not yet grown a C backend. `kernels.goose` is the seam where one goes.
+**Use `goose build`, not `goose run`, for numbers.** `goose run` compiles in
+process with TinyCC, which does not vectorise: the same contiguous `add` measures
+4.3 GB/s there against 112 from a clang build. Every performance figure this
+README carried before v0.4.0 was taken the wrong way and was 10x too low.
+
+**The matmul rows are a hardware comparison, not an implementation one.**
+Accelerate dispatches `sgemm` to AMX, the matrix coprocessor on Apple silicon,
+worth ~1.3 TFLOP/s from one core. Measured against the NEON FMA peak instead --
+4 lanes × 2 flops × 3.5 GHz, ~28 GFLOP/s -- `matmul_transb_into` is at 63% and
+`matmul_into` at 33%, the difference being that `(k, n)` weights are read down
+their columns. `docs/design.md` §13 has the breakdown.
+
+The library has no threads and no BLAS. `kernels.goose` is a flat, `checkfree`
+seam, written so a vector kernel can replace it -- but clang already vectorises
+those loops to within noise of hand-written NEON, so that seam buys
+replaceability, not a multiplier.
+
+## f16
+
+Half precision is a storage format, not an element type: weights sit in
+`View<u16>` and every operator converts to f32 and accumulates in f32.
+
+```goose
+tensor::half_encode_into(w16, w32);      // f32 weights -> half
+tensor::half_matmul_transb_into(y, x, w16);   // x @ w16^T, no decoded copy
+```
+
+The conversion is exhaustive-checked against numpy's `float16` over all 65536
+half patterns, in three implementations that agree bit for bit (a `_Float16`
+`fcvt`, its integer fallback for TinyCC, and the Goose reference). What it buys
+is bandwidth, not arithmetic: a half matmul is ~half the speed of the f32 one
+because each weight must be converted before it can multiply.
 
 ## API
 
@@ -134,6 +167,7 @@ not yet grown a C backend. `kernels.goose` is the seam where one goes.
 | `reduce` | `sum/mean/max/min_into(dst, src, axes, keepdims)`, `*_all`, `argmax_all` |
 | `matmul` | `matmul_into`, `matmul_transb_into`, `bmm_into`, `can_matmul` |
 | `linalg` | `softmax_axis_into`, `softmax_into` |
+| `half` | `half_to_f32`, `f32_to_half`, `half_decode_into`, `half_encode_into`, `half_dot`, `half_matmul_transb_into` |
 | `buffer` | `Buffer<T>`, `buffer`, `reserve`, `view`, `zeros`, `filled` |
 
 [`docs/api.md`](docs/api.md) documents each one.

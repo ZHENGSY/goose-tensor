@@ -110,3 +110,43 @@ and a unit check in `tests/tensor_test.goose`, which is the faster loop.
 
 A new demo is a Goose program that prints `<key> <value>` lines, plus a function
 in `ref/demos.py` that recomputes those keys and a row in `DEMOS`.
+
+## f16, where the space is small enough to be exhaustive
+
+Sampling is what you do when the input space is too large to cover. The half
+space is 65536 patterns, so `ref/half.py` covers all of it: every pattern
+decoded and compared with numpy's `float16`, bit for bit.
+
+| what | how many | criterion |
+|---|---|---|
+| decode | all 65536 patterns | bit-exact against `np.float16 -> np.float32` |
+| decode, NaN | 2046 patterns | NaN class agrees (payload is implementation-defined) |
+| encode | 40k values + 103 exact ties | bit-exact against `np.float32 -> np.float16` |
+| encode, boundaries | 65519, 65520, 2^-24, 2^-25, ±0.0 | named, each through its own call |
+
+An encode is where a hand-written conversion goes wrong quietly: truncation
+instead of round-to-nearest looks plausible on any single value and shifts half
+the results by one ulp. Ten thousand random values catch that only if the test
+compares *bits* rather than values, which is why this one does. The exact ties
+are generated on purpose, at exponents from -14 to 15, three mantissa offsets
+each -- a tie is the only case where round-to-even differs from round-half-up.
+
+Three implementations are compared, not one:
+
+* `_Float16`, which the operators use (one `fcvt`);
+* the integer fallback in the same header, which TinyCC gets;
+* `half_to_f32` / `f32_to_half` in Goose, the reference.
+
+The fallback is compiled into a second shared library with `-DTS_FORCE_SOFT` and
+`ref/half.py` is run twice, so the path that only a C compiler without `_Float16`
+would take is still executed by CI. This is not ceremony: the first version
+selected that fallback on *every* build, because the preprocessor condition
+tested `__SIZEOF_FLOAT16__`, which clang does not define. The software path was
+correct, so every check passed while the fast path was never run.
+
+The matmul is checked against a float64 reference rather than a float32 one:
+`act.astype(f64) @ w16.astype(f64).T` separates "the kernel accumulates in a
+different order" (2e-7) from "the kernel is wrong" (order 1). A second check
+confirms that a weight stored `(in, out)` instead of `(out, in)` gives a
+different answer, which pins the layout -- the shapes happen to agree when `k`
+and `n` are swapped, so only the numbers can.

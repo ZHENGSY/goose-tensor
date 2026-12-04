@@ -516,6 +516,60 @@ fn main() {
     check("can_view_of rejects a length mismatch",
           !tensor::can_view_of(8, dims2, mismatched));
 
+    // --- f16 as a storage format ---------------------------------------------
+    //
+    // The conversion is checked exhaustively against numpy in xval/half.py; here
+    // are the values whose bits are worth naming, plus the two operators.
+    check("half 1.0 decodes", tensor::half_to_f32(0x3C00) == 1.0);
+    check("half -2.0 decodes", tensor::half_to_f32(0xC000) == -2.0);
+    check("half smallest subnormal is 2^-24",
+          tensor::half_to_f32(0x0001) == 5.9604644775390625e-08);
+    check("half +inf decodes", tensor::half_to_f32(0x7C00) > 1.0e30);
+    check("half NaN decodes to NaN", tensor::half_to_f32(0x7E01) != tensor::half_to_f32(0x7E01));
+    check("half 1.0 encodes", tensor::f32_to_half(1.0) == 0x3C00);
+    var negzero: f32 = 0.0;
+    negzero = negzero * -1.0;
+    check("half -0.0 keeps its sign", tensor::f32_to_half(negzero) == 0x8000);
+    check("half 65504 is the largest finite", tensor::f32_to_half(65504.0) == 0x7BFF);
+    check("half overflows to inf above 65520", tensor::f32_to_half(65520.0) == 0x7C00);
+    // 1 + 2^-11 is exactly halfway between 1.0 and the next half; ties go to the
+    // even mantissa, which is 1.0.
+    check("half rounds a tie to even", tensor::f32_to_half(1.0 + 4.8828125e-4) == 0x3C00);
+    // Three halves of the way: the tie is now between mantissas 1 and 2, so it
+    // rounds to 2, the even one.
+    check("half rounds a tie up when the mantissa is odd",
+          tensor::f32_to_half(1.0 + 1.46484375e-3) == 0x3C02);
+
+    // Decode/encode round trip over a range, through views.
+    var hb = tensor::buffer<u16>();
+    var fb = tensor::buffer<f32>();
+    var rb = tensor::buffer<f32>();
+    tensor::zeros(hb, [8]);
+    tensor::zeros(fb, [8]);
+    tensor::zeros(rb, [8]);
+    var hv = tensor::view(hb);
+    var fv = tensor::view(fb);
+    var rv = tensor::view(rb);
+    var src8: f32[8] = [0.0, 1.0, -1.0, 0.5, 2.0, -0.25, 100.0, 1000.0];
+    var sv: tensor::View<f32> = tensor::contiguous(src8[..], [8]);
+    tensor::half_encode_into(hv, sv);
+    tensor::half_decode_into(rv, hv);
+    check("half round trip", near(rv.data[0], 0.0) && near(rv.data[1], 1.0) &&
+          near(rv.data[2], -1.0) && near(rv.data[3], 0.5) && near(rv.data[4], 2.0) &&
+          near(rv.data[5], -0.25) && near(rv.data[6], 100.0) && near(rv.data[7], 1000.0));
+
+    // The dot accumulates in f32: 0.5 * 0.25 eight times is 1.0, exact in f32
+    // and exactly representable in f16, so a half accumulate would pass too.
+    // The mixed form is the one an inference loop uses.
+    var ah = tensor::buffer<u16>();
+    tensor::zeros(ah, [4]);
+    var av2 = tensor::view(ah);
+    var fourths: f32[4] = [0.5, 1.0, -0.5, 2.0];
+    var fv2: tensor::View<f32> = tensor::contiguous(fourths[..], [4]);
+    tensor::half_encode_into(av2, fv2);
+    let d = tensor::half_dot(av2, av2);
+    check("half dot of [0.5,1,-0.5,2] with itself is 5.5", near(d, 5.5));
+
     print(passed, " passed, ", failed, " failed");
     if failed > 0 { exit(1); }
 }
