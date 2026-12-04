@@ -78,6 +78,8 @@ Metadata-only unless stated.
 | function | semantics | precondition |
 |---|---|---|
 | `contiguous(data, dims)` | a view over `data` with row-major strides | `1 <= dims.len <= 4`, non-negative, `data.len == product` |
+| `can_view_of(data_len, dims, steps)` | predicate for a caller-supplied layout | — |
+| `view_of(data, dims, steps)` | a view with explicit strides; `data` is trimmed to `span` | `can_view_of` |
 | `is_contiguous(v)` | row-major check, ignoring size-1 axes | — |
 | `reshape(v, dims)` | same elements, new shape | `v` contiguous, element count matches |
 | `flatten(v)` | `reshape(v, [numel(v)])` | `v` contiguous |
@@ -93,6 +95,14 @@ Metadata-only unless stated.
 
 `concat_into` is the only copying function in this module. If `axis == 0` and all
 three views are contiguous, it is two `copy_k` calls.
+
+`view_of` is the one constructor that takes the layout from the caller, and the
+only way to reach the library from another language's array: `numpy.as_strided`,
+Eigen's `Map<Matrix, Stride>` and a C host's `{ptr, shape, strides}` all land
+here. Strides are in elements, non-negative (a stride of 0 is a broadcast axis),
+and `data` is trimmed to the slice the view can reach, so a view never claims an
+element it cannot address and the contiguous fast paths still fire. `can_view_of`
+is the predicate for shapes that come from outside the program.
 
 NumPy's broadcast rule is on the **tail** of the shape, so `(3,) -> (2,3)` works
 and `(2,) -> (2,1)` does not. Use `unsqueeze` first to build a column.

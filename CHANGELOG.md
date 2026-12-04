@@ -4,6 +4,39 @@ All notable changes to this package. The API is destination-passing and
 pre-1.0: a minor version may rename or reshape functions, and `docs/api.md` is
 the reference for the current surface.
 
+## 0.3.0
+
+Checked against an implementation nobody here wrote, and the constructor that
+makes that possible.
+
+### Added
+
+- `view_of(data, dims, steps)` and the `can_view_of(data_len, dims, steps)`
+  predicate: a view whose layout the caller supplies, which is how a NumPy
+  array, an Eigen `Map<Matrix, Stride>` or a C host's
+  `{ptr, shape, strides}` reaches this library without a copy. `data` is trimmed
+  to `span`, so a view never claims an element it cannot address and the
+  contiguous fast paths still fire. Strides are in elements and non-negative; a
+  stride of 0 is a broadcast axis.
+- `xval/`: a C ABI over the operators (`capi.goose`), a ctypes binding, NumPy
+  reference definitions, 481 property checks across six physical layouts, and
+  four demos ported from NumPy, Eigen, PyTorch and ggml, each compared against
+  the same computation in NumPy. `sh xval/run.sh`; see `docs/xval.md`.
+
+### Changed
+
+- `tests/run.sh` runs the cross-validation last, when `python3` with numpy is
+  available, and skips it with a message when it is not.
+- 118 unit checks (was 108), covering `view_of` and `can_view_of`.
+
+### Documented
+
+- Four intended differences from NumPy, now asserted by the harness: a
+  reduction with an empty axis list reduces everything rather than nothing;
+  `max`/`min` skip NaN instead of propagating it; a full reduction with
+  `keepdims = false` writes shape `[1]` rather than rank 0; negative strides are
+  rejected.
+
 ## 0.2.1
 
 Enables a specialised layer to sit on this package without a second copy of any

@@ -8,8 +8,9 @@ caller-provided destination. The library never allocates and never frees; the on
 owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
 `reserve` call.
 
-Status: **v0.2.0**, 108 unit checks, benchmarked. Single-threaded, scalar
-kernels — see [Performance](#performance) for what that means in numbers.
+Status: **v0.3.0**, 118 unit checks, 481 cross-checks against NumPy,
+benchmarked. Single-threaded, scalar kernels — see
+[Performance](#performance) for what that means in numbers.
 
 ```goose
 import std;
@@ -37,7 +38,9 @@ tensor::zeros(buf, [rows, cols]);
 var v = tensor::view(buf);
 ```
 
-Run `sh tests/run.sh` for the typecheck, 108 unit checks and the example.
+Run `sh tests/run.sh` for the typecheck, 118 unit checks and the example;
+`sh xval/run.sh` cross-validates the operators against NumPy
+([Cross-validation](#cross-validation)).
 `docs/api.md` is the reference: every function, its preconditions and its cost.
 
 ## Why there is no `Tensor<T, [N]>`
@@ -75,6 +78,29 @@ Because operators index through strides instead of assuming contiguity:
   compiler.
 - **Reshape and flatten are metadata-only** for a contiguous view.
 
+## Cross-validation
+
+`tests/` checks this library against expectations written beside it, which
+cannot catch a misreading of what an operator is *supposed* to compute. `xval/`
+checks it against NumPy, over NumPy's own memory:
+
+- **481 property checks** — every operator, on random inputs, in six physical
+  layouts (contiguous, transposed, rank-3 axis swap, strided column, broadcast,
+  plain), compared against `ref/model.py`, which states each operator as the
+  NumPy primitive that defines it.
+- **Four ported demos** — the NumPy broadcasting guide, the Eigen "Getting
+  started" tutorial, PyTorch's `scaled_dot_product_attention` + `LayerNorm`, and
+  the ggml / llama.cpp conventions for `mul_mat`, `soft_max`, `norm`,
+  `rms_norm` — each a Goose program whose printed numbers are recomputed in
+  NumPy and compared.
+
+The two sides meet through a C ABI (`xval/capi.goose`) that passes
+`(data, shape, strides)`, so a transposed or broadcast array crosses as it lies
+in memory. `tensor::view_of` is the entry point that makes this possible, and
+the reason it exists in the public API. Deliberate differences from NumPy
+(reduction with no axes, NaN in `max`, 0-d results, negative strides) are
+asserted rather than papered over: see [docs/xval.md](docs/xval.md).
+
 ## Performance
 
 Measured with `goose run bench/tensor_bench.goose`, Apple M3 Pro, single thread,
@@ -102,7 +128,7 @@ not yet grown a C backend. `kernels.goose` is the seam where one goes.
 | module | surface |
 |---|---|
 | `core` | `View<T>`, `numel`, `is_empty`, `last_dim`, `offset`, `get`, `set`, `at_linear`, `span` |
-| `views` | `contiguous`, `is_contiguous`, `reshape`, `flatten`, `broadcast_to`, `can_broadcast_to`, `transpose`, `permute`, `narrow`, `rows`, `squeeze`, `unsqueeze`, `concat_into` |
+| `views` | `contiguous`, `view_of`, `can_view_of`, `is_contiguous`, `reshape`, `flatten`, `broadcast_to`, `can_broadcast_to`, `transpose`, `permute`, `narrow`, `rows`, `squeeze`, `unsqueeze`, `concat_into` |
 | `kernels` | flat-slice `checkfree` kernels: `add_k` … `argmax_k` |
 | `ops` | `add_into` … `clamp_into`, `sqrt/exp/log/tanh_into`, `dot` |
 | `reduce` | `sum/mean/max/min_into(dst, src, axes, keepdims)`, `*_all`, `argmax_all` |
@@ -158,9 +184,15 @@ The design was gated on compiler facts, each a file in `spike/`:
 - Next: a C/BLAS kernel backend behind `kernels.goose`, a threaded `matmul`, and
   f16 storage with f32 accumulation.
 
-## Relation to AIinGoose
+## Where this sits
 
-[AIinGoose](../AIinGoose) has its own `tensor/` package: an f32-only inference
-layer that owns a growable buffer, allocates destinations, and exports a C ABI.
-This repository is the opposite trade: no ownership by default, a generic element
-type, views, and a larger operator set. They do not share code.
+[`goose-llm`](../goose-llm) is the inference layer: an f32 `Tensor` that owns a
+growable buffer, the fused transformer kernels (norms, softmax, SwiGLU), and a C
+ABI for a host. It depends on this package for views, strides, broadcasting,
+multi-axis reduction and the flat kernels.
+
+[AIinGoose](../AIinGoose) is the engine above it — GGUF loading, sampler, KV
+cache, CLI and TUI.
+
+The split is: general mechanisms here, LLM-specific fusion there, application
+above.

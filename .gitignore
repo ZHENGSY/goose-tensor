@@ -1,3 +1,5 @@
 .DS_Store
 *.dSYM/
 /tmp/
+xval/build/
+__pycache__/

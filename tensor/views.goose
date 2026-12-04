@@ -51,6 +51,56 @@ fn contiguous<T>(data: T[:], dims: const i64[:]) -> View<T> {
     return View<T> { data: data, shape: shape, strides: strides, rank: dims.len };
 }
 
+// The one constructor that takes the layout from the caller: NumPy's
+// `as_strided`, Eigen's `Map<Matrix, Stride>`, Torch's `as_strided`. Every other
+// constructor derives the strides; this one is handed them, so it validates
+// what the operators assume -- rank in 1..MAX_RANK, non-negative extents, and
+// every reachable offset inside `data`.
+//
+// Strides are in elements and non-negative. No function in this package
+// produces a negative stride, and `span` -- which the operators and this
+// predicate both use -- assumes the largest offset is reached by positive
+// steps. A stride of 0 is legal and means a broadcast axis.
+fn can_view_of(data_len: i64, dims: const i64[:], steps: const i64[:]) -> bool {
+    if dims.len != steps.len { return false; }
+    if dims.len < 1 || dims.len > MAX_RANK { return false; }
+    var empty = false;
+    for i in dims.len {
+        if dims[i] < 0 || (steps[i] < 0 && dims[i] > 1) { return false; }
+        if dims[i] == 0 { empty = true; }
+    }
+    if empty { return true; }
+    var reach: i64 = 1;
+    for i in dims.len { reach += (dims[i] - 1) * steps[i]; }
+    return reach <= data_len;
+}
+
+// A view over a caller's layout. `data` is trimmed to the slice the view can
+// reach, so a view never carries a claim on elements it cannot address: that is
+// what lets the contiguous fast paths fire (`data.len == numel`).
+fn view_of<T>(data: T[:], dims: const i64[:], steps: const i64[:]) -> View<T> {
+    if !can_view_of(data.len, dims, steps) {
+        fail(str("view_of: shape and strides do not fit a buffer of ", data.len));
+    }
+    var shape:   i64[MAX_RANK] = [0, 0, 0, 0];
+    var strides: i64[MAX_RANK] = [0, 0, 0, 0];
+    var reach:   i64 = 1;
+    var empty = false;
+    for i in dims.len {
+        shape[i] = dims[i];
+        strides[i] = steps[i];
+        if dims[i] == 0 { empty = true; }
+    }
+    if empty {
+        reach = 0;
+    } else {
+        for i in dims.len { reach += (dims[i] - 1) * steps[i]; }
+    }
+    return View<T> {
+        data: data[0..reach], shape: shape, strides: strides, rank: dims.len
+    };
+}
+
 // Same elements, new shape, only for a contiguous view; metadata-only.
 fn reshape<T>(v: View<T>, dims: const i64[:]) -> View<T> {
     if !is_contiguous(v) { fail("reshape: the view must be contiguous; copy it first"); }

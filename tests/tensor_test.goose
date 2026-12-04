@@ -484,6 +484,38 @@ fn main() {
     tensor::sqrt_into(ddv, tensor::contiguous(da[..], [2]));
     check("f64 sqrt", near64(dd[0], 1.224744871391589));
 
+    // --- view_of: a layout the caller brings ---------------------------------
+    var base: f32[8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    var dims2: i64[2] = [2, 3];
+    var steps2: i64[2] = [3, 1];
+    var vf = tensor::view_of(base[..], dims2, steps2);
+    check("view_of row-major", vf.rank == 2 && vf.shape[1] == 3 && vf.strides[0] == 3);
+    check("view_of trims to span", vf.data.len == 6);
+    check("view_of reads", tensor::get(vf, [1, 2]) == 6.0);
+
+    // A zero stride is a broadcast axis: three rows, one element read each time.
+    var bshape: i64[2] = [3, 3];
+    var bsteps: i64[2] = [0, 1];
+    var vbc = tensor::view_of(base[..], bshape, bsteps);
+    check("view_of zero stride repeats", tensor::get(vbc, [2, 1]) == 2.0);
+    check("view_of zero stride is not contiguous", !tensor::is_contiguous(vbc));
+
+    // The layout transpose() produces, built by hand.
+    var tshape: i64[2] = [3, 2];
+    var tsteps: i64[2] = [1, 3];
+    var vtr = tensor::view_of(base[..], tshape, tsteps);
+    var vct = tensor::contiguous(base[0..6], [2, 3]);
+    check("view_of agrees with transpose",
+          tensor::get(vtr, [2, 1]) == tensor::get(tensor::transpose(vct), [2, 1]));
+
+    check("can_view_of accepts what fits", tensor::can_view_of(6, dims2, steps2));
+    check("can_view_of rejects a short buffer", !tensor::can_view_of(5, dims2, steps2));
+    var negsteps: i64[2] = [-1, 1];
+    check("can_view_of rejects a negative stride", !tensor::can_view_of(8, dims2, negsteps));
+    var mismatched: i64[3] = [2, 3, 1];
+    check("can_view_of rejects a length mismatch",
+          !tensor::can_view_of(8, dims2, mismatched));
+
     print(passed, " passed, ", failed, " failed");
     if failed > 0 { exit(1); }
 }
