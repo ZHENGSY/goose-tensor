@@ -1,10 +1,15 @@
 # goose-tensor
 
-A borrowed N-d tensor view library for [Goose](https://github.com/aardappel/goose).
+A borrowed N-d tensor library for [Goose](https://github.com/aardappel/goose).
 
 No heap, no allocator, no ownership. A tensor is a `View<T>`: a slice over the
 caller's buffer plus shape and strides. Every operator writes into a
-caller-provided destination. The library never allocates and never frees.
+caller-provided destination. The library never allocates and never frees; the one
+owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
+`reserve` call.
+
+Status: **v0.2.0**, 108 unit checks, benchmarked. Single-threaded, scalar
+kernels — see [Performance](#performance) for what that means in numbers.
 
 ```goose
 import std;
@@ -24,7 +29,16 @@ fn main() {
 }
 ```
 
-Run `sh tests/run.sh` for 29 unit checks, a typecheck and an example.
+When the shape is not known at compile time, let the library size the storage:
+
+```goose
+var buf = tensor::buffer<f32>();
+tensor::zeros(buf, [rows, cols]);
+var v = tensor::view(buf);
+```
+
+Run `sh tests/run.sh` for the typecheck, 108 unit checks and the example.
+`docs/api.md` is the reference: every function, its preconditions and its cost.
 
 ## Why there is no `Tensor<T, [N]>`
 
@@ -42,83 +56,79 @@ error: array size N names a type parameter, not a constant
 fn f<N>(a: i64[N]) -> i64 {
 ```
 
-So the rank is run-time metadata bounded by `MAX_RANK = 4`, and the element
-type is the only type parameter. This is the one structural departure from the
-reference design; everything else it proposed is implemented.
+So the rank is run-time metadata bounded by `MAX_RANK = 4`, and the element type
+is the only type parameter.
 
 ## What the view layer buys
 
 A `View<T>` is `{ data: T[:], shape: i64[4], strides: i64[4], rank: i64 }`.
 Because operators index through strides instead of assuming contiguity:
 
-- **Broadcast is a stride of 0.** `broadcast_to` sets the stride of a size-1
-  axis to 0; reads then re-fetch one value. No copy, no special-case loop.
+- **Broadcast is a stride of 0.** `broadcast_to` sets the stride of a stretched
+  axis to 0; reads then re-fetch one value.
 - **Transpose is a stride swap.** `matmul_transb_into(dst, a, w)` computes
   `a @ w^T` by transposing `w`'s last two strides. A GGUF `(out, in)` weight is
   used in place; there is no `B^T` copy.
-- **Several views share one buffer.** A read-only slice and a broadcast view
-  coexist; a writable view writes through to the caller's storage. All checked
-  by the compiler, none by the library.
-- **Reshape is metadata-only** for a contiguous view; it does not copy.
+- **Narrow is a data slice.** `narrow(v, axis, start, count)` cuts the borrow to
+  exactly the reachable span, so it is correct on a strided view too.
+- **Several views share one buffer**, read-only or writable, checked by the
+  compiler.
+- **Reshape and flatten are metadata-only** for a contiguous view.
+
+## Performance
+
+Measured with `goose run bench/tensor_bench.goose`, Apple M3 Pro, single thread,
+`goose v2026.4`, default build:
+
+| path | shape | result |
+|---|---|---|
+| `add_into`, contiguous | 1M f32 × 20 | 7.3–8.1 GB/s |
+| `add_into`, broadcast bias | 1024×1024 × 5 | 7.7–8.2 GB/s |
+| `matmul_transb_into` | 256×256×256 × 5 | 1.42–1.46 GFLOP/s |
+| `matmul_into` | 256×256×256 × 5 | 1.09–1.11 GFLOP/s |
+| `softmax_into` | 256×256 × 10 | 0.75–0.76 GB/s |
+
+The broadcast row matters: before the run split (see
+[design.md](docs/design.md#9-the-run-split)) a bias add measured 0.16 GB/s,
+because the strided path computed six integer divisions per element. Splitting
+the last axis into runs and handing each run to the flat kernel closed the gap.
+
+These are scalar kernels: no BLAS, no threads, no explicit SIMD. A 256³ f32
+matmul at 1.4 GFLOP/s is the honest number for a no-allocator library that has
+not yet grown a C backend. `kernels.goose` is the seam where one goes.
 
 ## API
 
-Core (`tensor/core.goose`):
+| module | surface |
+|---|---|
+| `core` | `View<T>`, `numel`, `is_empty`, `last_dim`, `offset`, `get`, `set`, `at_linear`, `span` |
+| `views` | `contiguous`, `is_contiguous`, `reshape`, `flatten`, `broadcast_to`, `can_broadcast_to`, `transpose`, `permute`, `narrow`, `rows`, `squeeze`, `unsqueeze`, `concat_into` |
+| `kernels` | flat-slice `checkfree` kernels: `add_k` … `argmax_k` |
+| `ops` | `add_into` … `clamp_into`, `sqrt/exp/log/tanh_into`, `dot` |
+| `reduce` | `sum/mean/max/min_into(dst, src, axes, keepdims)`, `*_all`, `argmax_all` |
+| `matmul` | `matmul_into`, `matmul_transb_into`, `bmm_into`, `can_matmul` |
+| `linalg` | `softmax_axis_into`, `softmax_into` |
+| `buffer` | `Buffer<T>`, `buffer`, `reserve`, `view`, `zeros`, `filled` |
 
-```goose
-View<T> { data, shape, strides, rank }
-numel(v)  last_dim(v)  offset(v, idx)  get(v, idx)  set(v, idx, value)
-at_linear(v, i)   // logical linear index -> physical offset
-```
-
-Views (`tensor/views.goose`), all metadata-only except `contiguous`'s check:
-
-```goose
-contiguous(data, dims)     is_contiguous(v)
-reshape(v, dims)           broadcast_to(v, dims)     transpose(v)
-rows(v, from, to)
-```
-
-Elementwise (`tensor/ops.goose`), destination-passing:
-
-```goose
-add_into(dst, a, b)  sub_into  mul_into  div_into
-fill_into(dst, value)  copy_into(dst, src)
-```
-
-Reductions (`tensor/reduce.goose`):
-
-```goose
-sum_all(v)  max_all(v)  mean_all(v)
-sum_axis_into(dst, src, axis)   mean_axis_into(dst, src, axis)
-```
-
-Matrix multiply (`tensor/matmul.goose`):
-
-```goose
-matmul_into(dst, a, b)          // (m,k) @ (k,n)
-matmul_transb_into(dst, a, b)   // (m,k) @ (n,k)^T
-```
+[`docs/api.md`](docs/api.md) documents each one.
 
 ## Contract
 
 1. **The caller owns storage.** Pass `buf[..]` to `contiguous`; the view borrows
-   it. The compiler checks the lifetime. The library has no `empty`, `zeros` or
-   any constructor that allocates.
+   it. The compiler checks the lifetime. `Buffer<T>` is the opt-in owner.
 2. **Operators are destination-passing.** `dst` must be a distinct variable from
-   the inputs. There is no allocating form, because there is nothing to allocate
-   from.
-3. **Shapes must match exactly.** `add_into` does not broadcast implicitly;
-   call `broadcast_to` first. This keeps the operator loop a single linear pass
-   in the contiguous case.
-4. **Rank is 1–4 at run time.** `MAX_RANK` is a constant; a rank outside it
-   aborts with a message that names the operation.
-5. **No negative strides, no dtype conversion, no views of views that outlive
-   their base.** A view is always a slice of a buffer that outlives it.
+   the inputs, and already have the output shape.
+3. **Shapes must match exactly.** `add_into` does not broadcast implicitly; call
+   `broadcast_to` first. This keeps the operator loop a single pass.
+4. **Rank is 1–4 at run time.** A rank outside it aborts with a message naming
+   the operation.
+5. **A violated precondition aborts.** Goose has no exceptions. Shapes from
+   untrusted input go through `can_broadcast_to` / `can_matmul` first.
+6. **No negative strides, no dtype conversion, no aliasing destination.**
 
 ## Spike record
 
-The design was gated on four compiler facts, each a file in `spike/`:
+The design was gated on compiler facts, each a file in `spike/`:
 
 | spike | question | result |
 |---|---|---|
@@ -127,25 +137,30 @@ The design was gated on four compiler facts, each a file in `spike/`:
 | `03_slice_view.goose` | slice as a struct field, returned and read | compiles and runs |
 | `04_multi_view.goose` | several views over one buffer, stride 0 broadcast | runs: `b[0][1] == b[1][1]` |
 | `05_write_view.goose` | writable view writes through | runs: storage becomes `7 7 7` |
+| `06_kernel_qualifiers.goose` | generic `checkfree simd fn` over slices | compiles and runs for f32/f64/i32 |
+| `07_buffer_struct.goose` | generic struct owning a growable | compiles: grow, reuse, shrink |
+| `08_buffer_view.goose` | a view over a `Buffer`'s growable escapes | runs: writes reach the buffer |
 
-These are kept as evidence, not as tests: `spike/02` is expected to fail, so
-`tests/run.sh` does not run the directory.
+`spike/02` is expected to fail; `tests/run.sh` does not run the directory.
 
 ## Limits and next steps
 
-- **Single-axis reductions.** Multi-axis and `keepdims` are not implemented.
-  `keepdims` matters for the norm pattern `x - mean(x, axis, keepdims)`.
-- **No SIMD seam yet.** The contiguous path is a plain loop the C compiler can
-  vectorize; the strided path recomputes a coordinate per element. A
-  `kernels.goose` layer with `simd fn`, replaceable by C, is the next step.
-- **No f16 / bf16, no dtype promotion.** `T` is whatever the buffer holds.
-- **No C ABI.** That belongs to a host binding, not to the view layer.
-- **No negative strides or arbitrary axis permutation.** `transpose` swaps the
-  last two axes; a general permutation is straightforward but not needed yet.
+- **Single-threaded, scalar.** No thread pool, no BLAS, no explicit NEON/AVX.
+  The `simd` qualifier is on the elementwise kernels but the backend only turns
+  it into per-ISA clones on x86.
+- **No f16/bf16** and no dtype promotion. `T` is the buffer's element type.
+- **No negative strides** and no arbitrary axis permutation beyond `permute`.
+- **`bmm` is a reference loop**, not a blocked kernel; it exists for correctness
+  and for shapes that do not fit `matmul_transb`.
+- **`max`/`min` reductions make two passes** to avoid needing a smallest value
+  for a generic `T`.
+- **No sort, no gather/scatter, no FFT.** Out of scope for v0.2.
+- Next: a C/BLAS kernel backend behind `kernels.goose`, a threaded `matmul`, and
+  f16 storage with f32 accumulation.
 
 ## Relation to AIinGoose
 
 [AIinGoose](../AIinGoose) has its own `tensor/` package: an f32-only inference
 layer that owns a growable buffer, allocates destinations, and exports a C ABI.
-This repository is the opposite trade: no ownership, no allocation, a generic
-element type, and views. They do not share code.
+This repository is the opposite trade: no ownership by default, a generic element
+type, views, and a larger operator set. They do not share code.

@@ -1,0 +1,254 @@
+# API reference
+
+Everything in `namespace tensor`. Anything not listed here is internal and may
+change without a version bump: `Run`, `Run1`, `Plan`, `run_base`, `run_base1`,
+`plan_reduce`, `accumulate`, `seed_regions`, `update_max`, `update_min`, `flat`,
+`lin_offset`, `fail`.
+
+## Conventions
+
+**Destination-passing.** Every operator has one form, `*_into(dst, ...)`, and
+writes into a view the caller built. Nothing returns a newly allocated tensor,
+because there is nowhere to allocate from. The destination's shape must already
+be the output shape; `dst` must be a distinct variable from the inputs.
+
+**Abort model.** Goose has no exceptions and no error returns. A violated
+precondition aborts the process with `tensor: <message>`. This is programmer
+error, in the same sense as an out-of-range slice. For shapes that come from a
+file or a network peer, test with the `can_*` predicates first:
+
+```goose
+if !tensor::can_broadcast_to(bias, [rows, cols]) { /* handle */ }
+if !tensor::can_matmul(a, b) { /* handle */ }
+```
+
+**Rank 1..4.** `MAX_RANK = 4`. A rank outside the range aborts. The element type
+`T` is the only type parameter; Goose rejects a length as a type parameter, so
+shapes are run-time metadata.
+
+**Strides and contiguity.** A view is row-major contiguous when, from the last
+axis backwards, each stride equals the product of the sizes after it. Size-1 axes
+are ignored, so `unsqueeze` costs nothing. Negative strides are not produced by
+any function in the package and are not supported.
+
+**Aliasing.** Inputs may alias each other (they are read-only). `dst` must not
+alias an input, with two documented exceptions: `axpy_into` allows `dst` and `x`
+to be the same view, and `copy_into` behaves like `memmove` when it is not (a
+properly overlapping copy through a strided path is undefined, so copy via a
+different buffer if the views overlap partially).
+
+**Paths.** Each elementwise operator picks one of three paths: all-contiguous
+(one `checkfree` kernel over the whole count), unit-stride last axis (one kernel
+call per run), or fully strided (a reference loop). They compute the same values.
+`matmul_into` and `matmul_transb_into` reassociate the summation, so a result is
+reproducible for a given call but not bit-identical between the two.
+
+## core.goose
+
+```goose
+let MAX_RANK = 4;
+
+struct View<T> {
+    data:    T[:],          // the borrowed elements
+    shape:   i64[4],
+    strides: i64[4],        // in elements
+    rank:    i64,
+}
+```
+
+| function | semantics | precondition | cost |
+|---|---|---|---|
+| `numel(v)` | product of the shape | — | O(rank) |
+| `is_empty(v)` | `numel(v) == 0` | — | O(rank) |
+| `last_dim(v)` | `shape[rank-1]` | rank ≥ 1 | O(1) |
+| `offset(v, idx)` | physical offset of a logical index | `idx.len == rank`, each index in range | O(rank) |
+| `get(v, idx)` | `v.data[offset(v, idx)]` | as `offset` | O(rank) |
+| `set(v&, idx, value)` | writes through | as `offset` | O(rank) |
+| `at_linear(v, i)` | physical offset of the `i`-th element in logical row-major order | `0 <= i < numel(v)`; not checked | O(rank) divisions |
+| `span(v)` | `max(reachable offset) + 1` | — | O(rank) |
+| `region_offset(v, axis, r)` | offset of the `r`-th position of the sub-space with `axis` removed | `axis` in range | O(rank) |
+
+`span` is what makes `narrow` safe on a strided view: the returned view's data
+slice is cut to exactly the reachable elements, not to `rows * cols`.
+
+## views.goose
+
+Metadata-only unless stated.
+
+| function | semantics | precondition |
+|---|---|---|
+| `contiguous(data, dims)` | a view over `data` with row-major strides | `1 <= dims.len <= 4`, non-negative, `data.len == product` |
+| `is_contiguous(v)` | row-major check, ignoring size-1 axes | — |
+| `reshape(v, dims)` | same elements, new shape | `v` contiguous, element count matches |
+| `flatten(v)` | `reshape(v, [numel(v)])` | `v` contiguous |
+| `can_broadcast_to(v, dims)` | NumPy rule, as a predicate | — |
+| `broadcast_to(v, dims)` | strides become 0 where an axis is stretched | `can_broadcast_to` |
+| `transpose(v)` | swap the last two axes' shape and strides | rank ≥ 2 |
+| `permute(v, order)` | `order[i]` is the source axis that becomes axis `i` | `order.len == rank`, a permutation |
+| `narrow(v, axis, start, count)` | sub-range of one axis, others full | `[start, start+count)` inside the axis |
+| `rows(v, from, to)` | `narrow(v, 0, from, to-from)` | rank 2 |
+| `squeeze(v, axis)` | drop a size-1 axis | `shape[axis] == 1`, rank ≥ 2 |
+| `unsqueeze(v, axis)` | insert a size-1 axis with stride 0 | `rank + 1 <= 4` |
+| `concat_into(dst&, a, b, axis)` | join two views along one axis | equal ranks, all other axes agree, `dst.shape[axis] == a+b` |
+
+`concat_into` is the only copying function in this module. If `axis == 0` and all
+three views are contiguous, it is two `copy_k` calls.
+
+NumPy's broadcast rule is on the **tail** of the shape, so `(3,) -> (2,3)` works
+and `(2,) -> (2,1)` does not. Use `unsqueeze` first to build a column.
+
+## kernels.goose
+
+Flat-slice kernels over `T[:]`. `checkfree` means the compiler proves no bounds
+check remains in the body, so each one asserts its length precondition once.
+Elementwise kernels are also `simd`; reduction kernels are not, because `simd`
+allows FMA, which changes the low bits of a sum.
+
+```goose
+add_k sub_k mul_k div_k maximum_k minimum_k      // (dst, a, b)
+fill_k(dst, v)          copy_k(dst, src)
+neg_k abs_k             clamp_k(dst, a, lo, hi)
+add_scalar_k sub_scalar_k mul_scalar_k div_scalar_k max_scalar_k min_scalar_k
+axpy_k(dst, x, alpha)                            // dst += alpha * x
+dot_k(a, b)  sum_k(a)  max_k(a)  min_k(a)  argmax_k(a)
+```
+
+These are public so a caller with a flat buffer can skip the view layer, and
+because they are the seam a C, BLAS or hand-written vector backend replaces. Each
+kernel's `assert` documents its length requirement.
+
+## ops.goose
+
+| function | semantics | notes |
+|---|---|---|
+| `add_into sub_into mul_into div_into` | elementwise, exact shapes | no implicit broadcast |
+| `maximum_into minimum_into` | elementwise max / min | NaN propagates as the comparison does: `max(NaN, x)` keeps `x` |
+| `fill_into(dst, v)` | every element becomes `v` | |
+| `copy_into(dst, src)` | elementwise copy | same shape |
+| `axpy_into(dst, x, alpha)` | `dst += alpha * x` | `dst` and `x` may be the same view |
+| `add_scalar_into mul_scalar_into` | `dst = a ± s`, `dst = a * s` | |
+| `neg_into abs_into relu_into` | unary | `abs` of the most negative integer aborts, as `abs` does |
+| `clamp_into(dst, a, lo, hi)` | clamp to `[lo, hi]` | `lo > hi` aborts |
+| `sqrt_into exp_into log_into tanh_into` | libm, one call per element | instantiate for floats only; an integer call fails to compile |
+| `dot(a, b) -> T` | sum of elementwise products | same shape; empty gives `default<T>()` |
+
+Division by zero follows IEEE for floats and aborts for integers.
+
+## reduce.goose
+
+```goose
+sum_into(dst&, src, axes, keepdims)
+mean_into(dst&, src, axes, keepdims)
+max_into(dst&, src, axes, keepdims)
+min_into(dst&, src, axes, keepdims)
+
+sum_all(v)  max_all(v)  min_all(v)  mean_all(v)  argmax_all(v) -> i64
+sum_axis_into(dst&, src, axis)   mean_axis_into(dst&, src, axis)   // keepdims=false
+```
+
+`axes` is a slice, so one call can reduce several axes; `axes.len == 0` reduces
+everything. Destination shape:
+
+| case | `keepdims == false` | `keepdims == true` |
+|---|---|---|
+| some axes reduced | rank `src.rank - axes.len`, kept axes in order | rank `src.rank`, reduced axes are 1 |
+| every axis reduced | rank 1, one element | rank `src.rank`, every axis 1 |
+
+```goose
+// A row sum that can be divided straight back into x.
+var ax: i64[1] = [1];
+sum_into(rowsum, x, ax[..], true);   // (n, d) -> (n, 1)
+div_into(dst, x, rowsum);            // broadcast not needed
+```
+
+Costs: `sum` and `mean` make one pass over the source; `max` and `min` make two
+(one to seed each destination from the first element of its region, which avoids
+needing a "smallest value" for a generic `T`). `mean` divides by the product of
+the reduced sizes; for an integer `T` that is integer division.
+
+`max_all` and `min_all` abort on an empty view. `argmax_all` returns the logical
+row-major index of the first maximum.
+
+NaN handling: `max`/`min` use `>` and `<`, so a NaN is ignored rather than
+propagated. If a region is all NaN, the result is the seeded first element.
+
+## matmul.goose
+
+| function | shapes | notes |
+|---|---|---|
+| `matmul_into(dst&, a, b)` | `(m,k) @ (k,n) -> (m,n)` | four output columns in flight when the destination row and `b`'s row are unit-stride |
+| `matmul_transb_into(dst&, a, b)` | `(m,k) @ (n,k)^T -> (m,n)` | the GGUF `(out, in)` layout; one `dot_k` per output element when both rows are unit-stride |
+| `bmm_into(dst&, a, b)` | `(batch,m,k) @ (batch,k,n) -> (batch,m,n)` | reference loop |
+| `can_matmul(a, b)` | predicate for the `matmul_into` shapes | |
+
+`bmm` has no flat-dot shortcut on purpose: in a `(batch,k,n)` operand the `k`
+axis is the middle one, so its stride is `n`, not 1. The reference loop walks it
+through strides.
+
+## linalg.goose
+
+```goose
+softmax_axis_into(dst&, src, axis)
+softmax_into(dst&, src)              // last axis
+```
+
+Per region (all other coordinates fixed): max for stability, `exp` into the
+destination while summing, then normalise. Three passes over the region, one
+scalar of state, no temporary buffer. `dst` must not alias `src`. An empty axis
+aborts.
+
+## buffer.goose
+
+```goose
+struct Buffer<T> { shape: i64[4], strides: i64[4], rank: i64, data: T[>..] }
+
+buffer<T>()                  // an empty buffer; `data` must be the last field
+reserve(b&, dims)            // size the storage, keep it when the count matches
+view(b&) -> View<T>          // borrow it
+zeros(b&, dims)              // reserve + fill 0
+filled(b&, dims, value)      // reserve + fill value
+buffer_numel(b&) -> i64      // b.data.len
+```
+
+A `Buffer` cannot be copied or returned from a function, because a growable may
+only be borrowed through a named variable. Declare it where it lives and pass it
+by reference:
+
+```goose
+var w = tensor::buffer<f32>();
+tensor::zeros(w, [128, 64]);
+var wv = tensor::view(w);
+```
+
+Do not hold a view across `reserve`: growing a borrowed buffer is rejected by the
+compiler, which is the point.
+
+## Error catalog
+
+Every message starts with `tensor:` and the operation name. The list of
+conditions, by operation:
+
+| message fragment | operation | cause |
+|---|---|---|
+| `rank must be 1..4` | `contiguous`, `reserve` | shape with 0 or >4 axes |
+| `buffer holds N elements, shape needs M` | `contiguous` | length mismatch |
+| `shapes must match exactly; call broadcast_to first` | binary ops | different shapes |
+| `the view must be contiguous; copy it first` | `reshape`, `flatten` | strided source |
+| `axis N out of range` | `narrow`, `permute`, `squeeze`, reductions, `softmax` | bad axis |
+| `inner dimensions differ, K against M` | matmul family | shape mismatch |
+| `destination is AxB, needs MxN` | matmul family | wrong output shape |
+| `the destination needs N elements on axis A` | `concat_into` | wrong output width |
+| `empty view` / `empty source` / `empty axis` | reductions, `softmax` | no elements |
+| `low bound is above the high bound` | `clamp_into` | `lo > hi` |
+
+## Adding an operator
+
+1. If it is a flat elementwise loop, add a `checkfree simd fn` to
+   `kernels.goose`; if it reduces, a `checkfree fn` without `simd`.
+2. Add the operator to `ops.goose` (or the right module) with the three paths:
+   all-contiguous, unit-stride run, strided reference.
+3. Validate every precondition **before** writing to `dst`.
+4. Add a check to `tests/tensor_test.goose` for each element type the operator
+   instantiates, including a strided and a broadcast operand.
+5. Run `sh tests/run.sh` and `goose run bench/tensor_bench.goose`.
+6. Document it here, with its precondition and its cost.
