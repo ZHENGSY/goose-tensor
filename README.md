@@ -8,9 +8,9 @@ caller-provided destination. The library never allocates and never frees; the on
 owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
 `reserve` call.
 
-Status: **v0.4.0**, 131 unit checks, 481 cross-checks plus an exhaustive f16
+Status: **v0.5.0**, 131 unit checks, 508 cross-checks plus an exhaustive f16
 check against NumPy, benchmarked against NumPy in both [columns](#performance).
-Single-threaded, no BLAS.
+Explicit NEON and SSE2/AVX2 kernels; single-threaded, no BLAS.
 
 ```goose
 import std;
@@ -117,16 +117,16 @@ count forced to one:
 
 | path | shape | goose | numpy | ratio |
 |---|---|---|---|---|
-| `add_into` | 1M f32 × 20 | 112.7 GB/s | 119.1 GB/s | 0.95x |
-| `add_into`, broadcast bias | 1024×1024 × 5 | 108.7 GB/s | 101.9 GB/s | 1.07x |
-| `sum_into`, last axis | 1024×1024 × 10 | 22.7 GB/s | 33.3 GB/s | 0.68x |
-| `dot` | 1M f32 × 20 | 42.8 GB/s | 634.7 GB/s | 0.07x |
-| `softmax_into` | 256×256 × 10 | 11.2 GB/s | 11.2 GB/s | 1.01x |
-| `matmul_transb_into` | 256³ × 5 | 18.9 GFLOP/s | 1110 GFLOP/s | 0.02x |
-| `matmul_into` | 256³ × 5 | 9.2 GFLOP/s | 1270 GFLOP/s | 0.01x |
-| `half_decode_into` | 1M × 20 | 123.0 GB/s | 122.4 GB/s | 1.01x |
-| `half_dot` | 1M × 20 | 24.7 GB/s | 3.1 GB/s | 7.9x |
-| `half_matmul_transb_into` | 256³ × 5 | 10.3 GFLOP/s | 1092 GFLOP/s | 0.01x |
+| `add_into` | 1M f32 × 20 | 120.4 GB/s | 118.7 GB/s | 1.01x |
+| `add_into`, broadcast bias | 1024×1024 × 5 | 123.8 GB/s | 105.8 GB/s | 1.17x |
+| `sum_into`, last axis | 1024×1024 × 10 | 32.2 GB/s | 33.0 GB/s | 0.98x |
+| `dot` | 1M f32 × 20 | 46.5 GB/s | 630.8 GB/s | 0.07x |
+| `softmax_into` | 256×256 × 10 | 11.4 GB/s | 11.6 GB/s | 0.99x |
+| `matmul_transb_into` | 256³ × 5 | 23.4 GFLOP/s | 1112.6 GFLOP/s | 0.02x |
+| `matmul_into` | 256³ × 5 | 14.4 GFLOP/s | 1262.2 GFLOP/s | 0.01x |
+| `half_decode_into` | 1M × 20 | 123.4 GB/s | 122.4 GB/s | 1.01x |
+| `half_dot` | 1M × 20 | 25.4 GB/s | 3.1 GB/s | 8.2x |
+| `half_matmul_transb_into` | 256³ × 5 | 10.5 GFLOP/s | 1097.4 GFLOP/s | 0.01x |
 
 Two things to read carefully.
 
@@ -138,8 +138,8 @@ README carried before v0.4.0 was taken the wrong way and was 10x too low.
 **The matmul rows are a hardware comparison, not an implementation one.**
 Accelerate dispatches `sgemm` to AMX, the matrix coprocessor on Apple silicon,
 worth ~1.3 TFLOP/s from one core. Measured against the NEON FMA peak instead --
-4 lanes × 2 flops × 3.5 GHz, ~28 GFLOP/s -- `matmul_transb_into` is at 63% and
-`matmul_into` at 33%, the difference being that `(k, n)` weights are read down
+4 lanes × 2 flops × 3.5 GHz, ~28 GFLOP/s -- `matmul_transb_into` is at 82% and
+`matmul_into` at 51%, the difference being that `(k, n)` weights are read down
 their columns. `docs/design.md` §13 has the breakdown.
 
 The library has no threads and no BLAS. `kernels.goose` is a flat, `checkfree`
@@ -212,9 +212,12 @@ The design was gated on compiler facts, each a file in `spike/`:
 
 ## Limits and next steps
 
-- **Single-threaded, scalar.** No thread pool, no BLAS, no explicit NEON/AVX.
-  The `simd` qualifier is on the elementwise kernels but the backend only turns
-  it into per-ISA clones on x86.
+- **Single-threaded.** No thread pool, no BLAS. The vector kernels are explicit
+  (`include/simd.h`): SSE2 baseline plus run-time AVX2 on x86-64, NEON on arm64.
+  Reductions deliberately do not use FMA, so a sum is the same bits on every
+  ISA; that costs about half the peak FLOPs on those paths.
+- **AVX2 is chosen at run time, AVX-512 is not used.** An x86 build carries both
+  the SSE2 and the AVX2 kernel; the first call to any operator asks cpuid once.
 - **No f16/bf16** and no dtype promotion. `T` is the buffer's element type.
 - **No negative strides** and no arbitrary axis permutation beyond `permute`.
 - **`bmm` is a reference loop**, not a blocked kernel; it exists for correctness

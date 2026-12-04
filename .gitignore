@@ -4,3 +4,4 @@
 xval/build/
 __pycache__/
 bench/build/
+tests/build/

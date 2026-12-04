@@ -234,10 +234,13 @@ imply `i + 3 < n` to its prover. Rewriting the condition as `i + 3 < n` states
 the fact directly and the same body compiles. The lesson generalizes: in a
 `checkfree` function, write the loop condition as the bound the body needs.
 
-`simd` builds one copy per instruction-set level. It is applied to elementwise
-kernels and withheld from reductions: `simd` lets the backend use FMA where the
-target has it, and FMA changes the low bits of a sum. A reduction result should
-not depend on which CPU it ran on, while `a * b` alone has nothing to contract.
+`simd` builds one copy per instruction-set level, and the kernels no longer use
+it. What it vectorises is the loop vectoriser, so it helps a map and not a
+reduction; and outside x86-64 + clang the backend emits no per-ISA copies at all
+(`GS_SIMD` is 0). The explicit kernels in `include/simd.h` replace it, and §15
+records what that cost and bought. The reason reductions are the hard case is
+still FMA: it changes the low bits of a sum, and a reduction result should not
+depend on which CPU it ran on.
 
 Reproducibility in practice: `dot_k` uses four accumulators in a fixed tree, so
 its summation order depends on the length, not on the data or the platform. It is
@@ -417,3 +420,118 @@ do not fit in cache and the product is memory-bound, a loss when they do. The
 honest summary is that this layer removes the *storage* cost of f16 and not the
 *arithmetic* cost, which is the right half of the problem for a library that
 cannot allocate a decoded copy of the weights.
+
+## 15. The vector layer
+
+### What `simd` actually did
+
+The qualifier was read as "this function is vectorised". It is not. It makes the
+backend emit one copy of the *body* per instruction-set level, and the body is
+still the scalar C that Goose generates; what makes any of it fast is the C
+compiler's loop vectoriser seeing a `target("avx2")` attribute. Two consequences
+follow, and both were measured rather than assumed:
+
+- **On arm64 there is no copy at all.** `GS_SIMD` is defined to 0 unless the
+  target is x86-64 and the compiler is clang, so the qualifier is a no-op there
+  and NEON came from the vectoriser alone.
+- **A reduction is out of reach.** The vectoriser may not reassociate a sum, and
+  `dot_k`'s four accumulators are written as four scalar chains; clang keeps
+  them scalar. The elementwise map was 112 GB/s, and the reduction paths were
+  what the scalar loop gave.
+
+So the kernels are written out: `tensor/include/simd.h`, included through
+`c_headers`, with `tensor/vecops.goose` as the seam.
+
+### Three implementations, one tree
+
+| target | elementwise | reduction | selected by |
+|---|---|---|---|
+| x86-64 | SSE2 (4×f32, 2×f64), AVX2 (8/4) | SSE2 width | `ts_x86_level()`, cpuid once |
+| arm64 | NEON (4/2) | NEON width | compile time, always |
+| TinyCC, other | plain C | plain C | `__TINYC__`, or neither arch |
+
+AVX2 is not used for reductions on purpose. Eight lanes would be a different
+summation tree from the scalar four, and then a `sum` would depend on the CPU.
+The elementwise kernels can use the full width because a map has no order to
+preserve; `matmul_flat` can too, because it vectorises across output columns and
+each lane still sums over `k` in order.
+
+`matmul_transb` is the projection an inference loop runs, and it is four output
+columns in flight with four lanes over `k` inside each. Per column that is
+exactly `dot`'s tree, so a row of the result is bit-identical to calling `dot` on
+the same two rows -- which is what `tests/simd_check.c` asserts.
+
+### The FMA that crept back in
+
+`axpy` disagreed with its own scalar reference in the last bit on arm64, and the
+cause was not the tree. clang's default is `-ffp-contract=on`, and it fused
+
+```
+vaddq_f32(d, vmulq_f32(x, a))     ->     vfmaq_f32(d, x, a)
+```
+
+even though the two intrinsics are on separate statements. Once they are
+intrinsics in one basic block, "written as two statements" is not a barrier. The
+fix is a file-scope `#pragma clang fp contract(off)` in `simd.h`; the disassembly
+of the test now has zero `fmadd`/`vfma` instructions, and the C test compares
+with `memcmp` rather than a tolerance because of it.
+
+This is the trade the layer makes: no FMA on the reduction paths, so a sum is
+the same bits on SSE2, AVX2 and NEON, at roughly half the peak FLOPs. On this
+machine the `matmul_transb` kernel runs at 82% of the 4-lane non-FMA peak
+(28 GFLOP/s), which is the number to read; an FMA version would be faster and
+would answer differently on a CPU without it.
+
+### What it moved
+
+Apple M3 Pro, single thread, `goose build`, best of five, before → after:
+
+| case | v0.4 | v0.5 | |
+|---|---|---|---|
+| `add_into`, 1M | 112.7 GB/s | 120.4 GB/s | now at memory bandwidth |
+| `add_into`, broadcast | 108.7 | 123.8 | |
+| `sum_into`, last axis | 22.7 | 32.2 | 0.68x → 0.98x of NumPy |
+| `dot`, 1M | 42.8 | 46.5 | bandwidth-bound |
+| `matmul_into`, 256³ | 9.2 GFLOP/s | 14.4 | 51% of the non-FMA peak |
+| `matmul_transb_into`, 256³ | 18.9 | 23.4 | 82% |
+| `softmax_into` | 11.2 | 11.4 | unchanged: `exp` is scalar |
+
+`softmax` is left out on purpose. Two of its three passes are a max and a sum
+that could vectorise, but the middle one is `exp`, which has no vector
+instruction; the measurable gain was inside the noise, and vectorising the sum
+would have changed its tree for nothing.
+
+### How the x86 path is tested without an Intel machine
+
+Rosetta runs x86-64 code on this Mac, so `tests/run.sh` cross-compiles the C
+check to `x86_64-apple-macos11` and runs it: once as built (the SSE2 baseline,
+since Rosetta does not advertise AVX2 in cpuid), and once with
+`-DTS_FORCE_AVX2`, which makes `ts_x86_level` return 1 regardless. Both runs
+compare every kernel with the scalar loops by `memcmp`, and both say
+`all bit-identical`. That covers the wide kernels' arithmetic; what it cannot
+cover is how fast they are on real Intel silicon, and no number in this
+repository claims to. `objdump` over the same binary shows the `ymm` forms and
+zero `vfmadd`/`vfmsub`, which is the other half of the claim.
+
+The AVX2 elementwise kernels are a separate expansion from the SSE2 ones, not a
+template over the width, so "the SSE2 one is right" would not have implied "the
+AVX2 one is right". That is why the forced run exists rather than a note saying
+the two are obviously equivalent.
+
+### Not done, and why
+
+- **AVX-512.** A wider elementwise kernel is a copy of the AVX2 one, but the
+  reduction tree cannot widen without breaking the reproducibility rule, and the
+  CPUs that have it downclock under sustained wide work. AVX2 is the useful
+  target on Intel today.
+- **FMA.** Above: it is a switch that trades a bit of reproducibility for about
+  2x on the reduction paths. A `-DTS_SIMD_FMA` build is the obvious next step if
+  a caller would rather have it; it is not on by default because the library's
+  promise is that a sum does not depend on the machine.
+- **Threads.** `matmul_transb` is embarrassingly parallel over rows, and eight
+  cores would put it past 100 GFLOP/s. That is a different change: Goose's
+  `thread_fn` needs `goose build`, and the library currently has no policy for
+  how many workers a caller wants.
+- **A blocked `matmul_flat`.** Its 14 GFLOP/s is a memory-traffic problem (the
+  right-hand matrix is re-read once per output row), not an instruction problem.
+  Tiling would fix it and is not on the path an inference loop takes.

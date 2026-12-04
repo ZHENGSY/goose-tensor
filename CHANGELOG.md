@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.5.0
+
+Explicit vector kernels, and one answer on every instruction set.
+
+`simd fn` was doing less than the documentation claimed. It makes the backend
+emit one copy of a body per instruction set, but the body is still scalar C, and
+what made it fast was the loop vectoriser: that works for an elementwise map,
+does not work for a reduction with a fixed summation tree, and on arm64 Goose
+emits no per-ISA copies at all (`GS_SIMD` is 0 outside x86-64 + clang). The
+kernels are now written out.
+
+### Added
+
+- `tensor/include/simd.h`: hand-written f32 and f64 kernels -- SSE2 as the x86-64
+  baseline, AVX2 chosen once at run time from cpuid (with the OS XSAVE check),
+  NEON on arm64, plain C for TinyCC and anything else. Elementwise binary and
+  unary, scalar operand, `clamp`, `axpy`, `fill`, `copy`, `sum`/`max`/`min`,
+  `dot`, `matmul_flat`, `matmul_transb`.
+- `tensor/vecops.goose`: one concrete overload per operator per float type, plus
+  `ts_keep_f64` so the C header's `sl_f64` typedef exists in an f32-only program.
+  Goose resolves overloads after monomorphisation, so generic code with
+  `T = f32` binds the f32 kernel and `T = i32` binds the generic fallback: the
+  dispatch is a compile-time decision, with no type test and no tag.
+- `tests/simd_check.c`: every kernel against an exact scalar copy of its loop,
+  compared with `memcmp` on the float, over lengths 0..17, 31, 64, 65, 255, 256,
+  1000, 1001 and a data set containing NaN, both zeros, both infinities and
+  denormals. It is the check that "vectorised" does not mean "close enough".
+- `tests/vec_test.goose`: the dispatch, run once under TinyCC (C kernels on the
+  scalar path) and once as a clang build (NEON, or SSE2/AVX2).
+
+### Changed
+
+- **The flat kernels are no longer `simd fn`.** `simd` is gone from
+  `kernels.goose`; the vectorisation is explicit and the qualifier would only
+  produce redundant per-ISA copies that call the same dispatcher.
+- **Nothing in the reduction path uses FMA.** `#pragma clang fp contract(off)` in
+  `simd.h`: clang had fused `vaddq_f32(d, vmulq_f32(x, a))` into one FMA on
+  arm64, so the vector `axpy` disagreed with its scalar reference in the last
+  bit. The four-stream tree is now bit-identical on SSE2, AVX2, NEON and scalar.
+  This costs the reduction paths about half their peak FLOPs and is written down
+  in `docs/design.md` §15.
+- `sum_into` (last axis): 22.7 -> 32.2 GB/s, 0.68x -> 0.98x of NumPy.
+- `matmul_into`: 9.2 -> 14.4 GFLOP/s; `matmul_transb_into`: 18.9 -> 23.0.
+- `add_into`: 112.7 -> 120.4 GB/s; broadcast bias 108.7 -> 123.8.
+- The `dot` kernel is now four lanes over the same streams as the scalar loop,
+  so its result is unchanged, and it is 8% faster; NumPy's column remains BLAS.
+
+### Fixed
+
+- `half.h`'s bulk conversions are unchanged, but the same `contract(off)` now
+  covers the whole header, so a future intrinsic cannot start fusing.
+
 ## 0.4.0
 
 f16 as a storage type, and the measurements redone.

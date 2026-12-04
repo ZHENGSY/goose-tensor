@@ -109,10 +109,12 @@ and `(2,) -> (2,1)` does not. Use `unsqueeze` first to build a column.
 
 ## kernels.goose
 
-Flat-slice kernels over `T[:]`. `checkfree` means the compiler proves no bounds
-check remains in the body, so each one asserts its length precondition once.
-Elementwise kernels are also `simd`; reduction kernels are not, because `simd`
-allows FMA, which changes the low bits of a sum.
+Flat-slice kernels over `T[:]`. Each `*_k` entry states its length precondition
+once and hands the loop to `*_run`, which has an f32 and an f64 overload in
+`vecops.goose` (the C kernels in `include/simd.h`) and a generic `checkfree`
+fallback here. Goose resolves the overload after monomorphisation, so the choice
+is made at compile time from `T`: no type test, no tag. The fallbacks are also
+the reference implementations the C kernels are compared against, bit for bit.
 
 ```goose
 add_k sub_k mul_k div_k maximum_k minimum_k      // (dst, a, b)
@@ -122,6 +124,26 @@ add_scalar_k sub_scalar_k mul_scalar_k div_scalar_k max_scalar_k min_scalar_k
 axpy_k(dst, x, alpha)                            // dst += alpha * x
 dot_k(a, b)  sum_k(a)  max_k(a)  min_k(a)  argmax_k(a)
 ```
+
+### vecops.goose
+
+The vector seam. For each operator above (except `argmax_k`, which returns an
+index) there are two concrete overloads, `f32[:]` and `f64[:]`, which call
+`include/simd.h`. The generic fallback lives beside the `*_k` it belongs to, so a
+call with `T = i32` still compiles and still runs the plain loop.
+
+```goose
+add_run(dst, a, b)             // f32/f64 -> C, otherwise the reference loop
+sum_run(a)  dot_run(a, b)
+matmul_flat_run(dst, a, b, m, k, n)
+matmul_transb_run(dst, a, b, m, k, n)
+```
+
+The C kernels are SSE2 on x86-64, with an AVX2 version selected once at run time
+from cpuid; NEON on arm64; plain C under TinyCC and elsewhere. Reductions keep
+the same four-stream tree on every path and never use FMA, so their result does
+not depend on the instruction set -- `tests/simd_check.c` compares each kernel
+with the fallback using `memcmp` over the float.
 
 These are public so a caller with a flat buffer can skip the view layer, and
 because they are the seam a C, BLAS or hand-written vector backend replaces. Each
@@ -289,12 +311,15 @@ conditions, by operation:
 
 ## Adding an operator
 
-1. If it is a flat elementwise loop, add a `checkfree simd fn` to
-   `kernels.goose`; if it reduces, a `checkfree fn` without `simd`.
+1. Add the `*_k` entry and a generic `checkfree *_run` to `kernels.goose`. If the
+   operator is hot enough to be worth it, add an f32/f64 overload in
+   `vecops.goose` and a kernel in `include/simd.h`, with the same summation tree
+   as the fallback (and no FMA).
 2. Add the operator to `ops.goose` (or the right module) with the three paths:
    all-contiguous, unit-stride run, strided reference.
 3. Validate every precondition **before** writing to `dst`.
 4. Add a check to `tests/tensor_test.goose` for each element type the operator
    instantiates, including a strided and a broadcast operand.
-5. Run `sh tests/run.sh` and `goose run bench/tensor_bench.goose`.
+5. Run `sh tests/run.sh` (unit checks, the C kernels, both dispatch paths, and
+   `xval`), then `sh bench/run.sh` for numbers -- never `goose run`.
 6. Document it here, with its precondition and its cost.

@@ -17,6 +17,7 @@ namespace tensor;
 import std;
 import core;
 import kernels;
+import vecops;
 import views;
 import ops;
 import reduce;

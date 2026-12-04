@@ -20,6 +20,7 @@ import core;
 import views;
 import kernels;
 import ops;
+import vecops;
 
 fn can_matmul<T>(a: View<T>, b: View<T>) -> bool {
     return a.rank == 2 && b.rank == 2 && a.shape[1] == b.shape[0];
@@ -36,11 +37,20 @@ fn can_matmul<T>(a: View<T>, b: View<T>) -> bool {
 
 // dst (m, n) = a (m, k) @ b (k, n); all three contiguous, row-major, and `dst`
 // must not alias an input.
+//
+// f32 and f64 go to the C kernel, which runs eight columns of the output in one
+// AVX2 register (four on SSE2/NEON) with each lane summing over k in order. The
+// generic fallback is the same four-columns-at-a-time loop the package shipped
+// before, and its per-column order is the same, so the two agree bit for bit.
 fn matmul_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
     if m < 0 || k < 0 || n < 0 { fail("matmul: negative dimension"); }
     if a.len != m * k || b.len != k * n || dst.len != m * n {
         fail(str("matmul: length mismatch for ", m, "x", k, " by ", k, "x", n));
     }
+    matmul_flat_run(dst, a, b, m, k, n);
+}
+
+fn matmul_flat_run<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
     for i in m {
         let abase = i * k;
         let dbase = i * n;
@@ -78,11 +88,19 @@ fn matmul_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: 
 // dst (m, n) = a (m, k) @ b (n, k)^T, with `b` in the (out, in) layout a GGUF
 // projection already has. Each output element is one contiguous dot product over
 // a weight row, so no transposed copy is made.
+//
+// f32 and f64 go to the C kernel: four rows of `b` at a time, four lanes over k
+// inside each, which is the same four-stream tree as `dot_k` and therefore
+// bit-identical to it per element. The fallback is `dot_k` per element.
 fn matmul_transb_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
     if m < 0 || k < 0 || n < 0 { fail("matmul_transb: negative dimension"); }
     if a.len != m * k || b.len != n * k || dst.len != m * n {
         fail(str("matmul_transb: length mismatch for ", m, "x", k, " and ", n, "x", k));
     }
+    matmul_transb_run(dst, a, b, m, k, n);
+}
+
+fn matmul_transb_run<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
     for i in m {
         let abase = i * k;
         let arow = a[abase..abase + k];
