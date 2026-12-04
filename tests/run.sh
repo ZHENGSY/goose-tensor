@@ -13,6 +13,7 @@ fail() { echo "FAIL  $*"; exit 1; }
 
 echo "== typecheck =="
 "$GOOSE" check tensor/tensor.goose || fail "tensor/tensor.goose"
+"$GOOSE" check mt/mt.goose || fail "mt/mt.goose"
 
 echo "== unit checks =="
 "$GOOSE" run tests/tensor_test.goose || fail "tests/tensor_test.goose"
@@ -30,6 +31,11 @@ echo "== overload dispatch (clang, NEON or SSE2/AVX2) =="
 "$GOOSE" build tests/vec_test.goose -o tests/build/vec_test >/dev/null \
     || fail "build tests/vec_test.goose"
 ./tests/build/vec_test || fail "tests/vec_test.goose (build)"
+
+echo "== threaded products (clang, a real pool) =="
+"$GOOSE" build tests/mt_test.goose -o tests/build/mt_test >/dev/null \
+    || fail "build tests/mt_test.goose"
+./tests/build/mt_test || fail "tests/mt_test.goose"
 
 # The x86 kernels, on an Apple-silicon Mac: Rosetta runs x86-64 code, and it
 # implements AVX2 without advertising it in cpuid, so the wide path needs

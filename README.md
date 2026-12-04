@@ -8,9 +8,11 @@ caller-provided destination. The library never allocates and never frees; the on
 owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
 `reserve` call.
 
-Status: **v0.5.0**, 131 unit checks, 508 cross-checks plus an exhaustive f16
-check against NumPy, benchmarked against NumPy in both [columns](#performance).
-Explicit NEON and SSE2/AVX2 kernels; single-threaded, no BLAS.
+Status: **v0.6.0**, 131 unit checks, 37 threaded-vs-serial check groups, 508
+cross-checks plus an exhaustive f16 check against NumPy, benchmarked against
+NumPy in both [columns](#performance). Explicit NEON and SSE2/AVX2 kernels, no
+BLAS; a thread pool in `mt/` for the matrix products, 2-3.7x over the serial
+kernels.
 
 ```goose
 import std;
@@ -142,10 +144,30 @@ worth ~1.3 TFLOP/s from one core. Measured against the NEON FMA peak instead --
 `matmul_into` at 51%, the difference being that `(k, n)` weights are read down
 their columns. `docs/design.md` §13 has the breakdown.
 
-The library has no threads and no BLAS. `kernels.goose` is a flat, `checkfree`
-seam, written so a vector kernel can replace it -- but clang already vectorises
-those loops to within noise of hand-written NEON, so that seam buys
-replaceability, not a multiplier.
+### Threads
+
+`mt/` is a second package over the same kernels. Its numbers, same machine, same
+`goose build`, serial against a pool of eight:
+
+| path | shape | serial | 8 workers | |
+|---|---|---|---|---|
+| `matmul_transb_into` | 256³ | 22.5 GFLOP/s | 49.3 | 2.19x |
+| `matmul_transb_into` | 512³ | 17.8 | 63.8 | 3.58x |
+| `matmul_transb_into` | 1024³ | 15.4 | 60.7 | 3.94x |
+| `matmul_into` | 512³ | 12.8 | 38.4 | 2.99x |
+| `matmul_transb_into` | 1×4096×4096 | 12.1 | 12.1 | falls back |
+
+The last row is the interesting one. Goose threads share no memory, so a worker
+is a separate program that gets a *copy* of its block: crossing a thread boundary
+is a copy, and copies do not get cheaper as the pool grows. A single-token
+projection moves 200 MB to do 33 MFLOP -- 0.17 flops per byte -- so the pool
+declines it and the serial kernel runs instead. `mt/worth_it` is that judgement,
+and it is why this is not the default.
+
+Not the default for a second reason: a Goose program that holds a `thread_fn`
+using a queue cannot be run by `goose run` (TinyCC cannot place thread-local
+storage), so importing the pool would take the fast edit-run loop away from every
+user of `tensor`. `docs/design.md` §16 has the protocol and the measurements.
 
 ## f16
 
@@ -212,10 +234,13 @@ The design was gated on compiler facts, each a file in `spike/`:
 
 ## Limits and next steps
 
-- **Single-threaded.** No thread pool, no BLAS. The vector kernels are explicit
+- **Single-threaded unless you ask.** No BLAS. The vector kernels are explicit
   (`include/simd.h`): SSE2 baseline plus run-time AVX2 on x86-64, NEON on arm64.
   Reductions deliberately do not use FMA, so a sum is the same bits on every
   ISA; that costs about half the peak FLOPs on those paths.
+- **Threading is a separate package, and one call at a time.** `mt/` needs
+  `goose build`, and its queues are one per type per process, so two threads
+  calling `mt::matmul_into` concurrently would mix their blocks. One at a time.
 - **AVX2 is chosen at run time, AVX-512 is not used.** An x86 build carries both
   the SSE2 and the AVX2 kernel; the first call to any operator asks cpuid once.
 - **No f16/bf16** and no dtype promotion. `T` is the buffer's element type.
@@ -225,8 +250,8 @@ The design was gated on compiler facts, each a file in `spike/`:
 - **`max`/`min` reductions make two passes** to avoid needing a smallest value
   for a generic `T`.
 - **No sort, no gather/scatter, no FFT.** Out of scope for v0.2.
-- Next: a C/BLAS kernel backend behind `kernels.goose`, a threaded `matmul`, and
-  f16 storage with f32 accumulation.
+- Next: a C/BLAS kernel backend behind `kernels.goose`, a blocked `matmul_flat`,
+  and f16 weights fed straight to the matrix kernels.
 
 ## Where this sits
 

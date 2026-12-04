@@ -535,3 +535,130 @@ the two are obviously equivalent.
 - **A blocked `matmul_flat`.** Its 14 GFLOP/s is a memory-traffic problem (the
   right-hand matrix is re-read once per output row), not an instruction problem.
   Tiling would fix it and is not on the path an inference loop takes.
+
+## 16. Threads
+
+### Why it is a second package
+
+The first version put the pool in `tensor/` and imported it from the package
+entry point. `goose run tests/tensor_test.goose` then failed with
+
+```
+JIT mode does not support threads yet (TinyCC cannot place thread-local
+storage in an in-memory run)
+```
+
+for a program that calls nothing threaded at all. The compiler only emits
+reachable code, which is why a `thread_fn` that nobody calls is harmless -- but a
+`thread_fn` that uses a queue is not: the queue is per type for the whole
+process, its storage is thread-local, and the backend gives up on the program
+before it knows what is reachable. A module holding one poisons `goose run` for
+everything that imports it.
+
+That is a hard constraint, not a bug to work around, and it lines up with what
+the language already says: a program with threads needs `goose build`. So the
+pool is `mt/`, its own package and its own namespace, and importing it is a
+statement that the program builds with a real compiler. `tensor` keeps its
+`goose run` loop, which the unit tests, the example and the xval harness all use.
+
+### The protocol, which the language chose for us
+
+Goose threads share no memory. A worker is a separate program with its own data
+stacks and its own copy of every global, taken at spawn; the only way a value
+crosses is a typed queue, and what crosses must be **flat** -- no references and
+no slices at any depth. `struct Block { a: f32[], b: f32[], ... }` qualifies: a
+`T[]` is variable-size but contiguous, so the message is one copy.
+
+So there is no way to hand a worker the caller's buffer. The shape of the code
+follows:
+
+1. Split the output. Rows when `m >= n`, columns otherwise -- the axis whose
+   partitioning duplicates the *smaller* operand, since every worker needs all of
+   the replicated one.
+2. Queue one `Block` per worker: its band of the output rows, its `a` rows, and
+   either all of `b` (rows split) or its own band of `b` (columns split).
+3. Spawn, then collect one `Result` per worker and scatter it into `dst`.
+4. `thread_wait` each worker.
+
+The worker builds views over its private copies and calls the package operators
+-- `matmul_transb_into`, `matmul_into` -- so there is still one implementation of
+each inner loop, and a block's arithmetic is the arithmetic the serial path does.
+A block's origin does not enter the summation order, so the results agree bit for
+bit; `tests/mt_test.goose` uses `==`. This is the same argument as §15's, one
+level up: parallelism across outputs cannot change a sum over `k`.
+
+### What it costs, and the shape that is not worth it
+
+Crossing the boundary is a copy, and the copies do not shrink as the pool grows.
+Per call:
+
+| split | replicated | moved |
+|---|---|---|
+| rows | all of `b` | nt x `n`k + `m`k + `m`n |
+| columns | all of `a` | nt x `m`k + `n`k + `m`n |
+
+At 256 cubed the block floor holds the pool at four, and the call goes from
+1.56 ms to 0.66 ms: 0.39 ms of arithmetic (the serial time over four) plus about
+0.3 ms of copying and spawning. A round trip of eight 256 KB messages through a
+queue, with the scatter, measures 0.45 ms on its own. That is why 256 cubed gains
+2.2x and not 4x from four blocks -- at that size the call is half data movement.
+The traffic is not an overhead a faster core would hide; it is the price of the
+memory model, and it shrinks only if the same bytes go to fewer workers.
+
+That also produces the one negative result worth recording: a single-token
+projection, 1 x 4096 x 4096. It has 33 MFLOP of work and moves 200 MB to do it,
+0.17 flops per byte, so it is bound by memory and the extra copies are pure
+loss -- the first measurement was 4.4 GFLOP/s against the serial kernel's 12.2,
+three times slower. Hence `worth_it`: at least `1<<23` multiply-adds *and* at
+least two multiply-adds per byte moved. The token shape now declines the pool and
+runs the serial kernel unchanged, and the benchmark prints both rows so the
+decision stays visible.
+
+The pool sizing came from measurement, not from `hardware_threads()`:
+
+| pool | 256³ | 512³ | 1024³ |
+|---|---|---|---|
+| 1 (serial) | 1.56 | 16.06 | 142 |
+| 2 | 1.02 | 8.72 | 76.8 |
+| 4 | 0.68 | 4.77 | 41.6 |
+| 6 | -- | 4.37 | 35.4 |
+| 8 | -- | 4.23 | 35.5 |
+| 11 | -- | -- | 37.2 |
+| 16 | -- | -- | 37.2 |
+
+(milliseconds). The dashes are the block floor: `MIN_BLOCK` gives every worker at
+least 64 rows, so a 256-row product cannot form more than four blocks and a
+512-row one no more than eight, whatever the request. Two effects are visible
+past that: 1024 cubed gets slower beyond eight workers because the memory system
+is saturated, and on a hybrid CPU the last cores are efficiency cores. So `auto`
+stops at 8 and an explicit request is capped at 16, and the block floor cuts the
+pool further at small sizes.
+
+### Not done
+
+- **A persistent pool.** Spawning eight workers costs ~0.19 ms per call. A pool
+  that lives across calls would remove it, but it needs a start and a stop in the
+  API, and at the sizes where the pool pays for itself that is 20-40% of a call,
+  not 90%.
+- **Shared-memory workers.** `thread_fn` cannot share a buffer, so this design
+  copies by construction. A C-side `pthread` kernel behind `include/simd.h` would
+  skip the copies and could reach the memory bandwidth limit -- but it would also
+  be a second threading model in one library, and the point here was to use the
+  language's.
+- **A two-dimensional split.** The 1D split sends all of `b` to every worker (or
+  all of `a`, when the columns are split). Splitting both axes would cut the
+  replicated bytes roughly in half at 256 cubed -- 8 copies of a 256 KB operand
+  become 4 copies of half of each -- which is worth ~1.4x on a call that is
+  already dominated by that copy. The block message is already rectangular, so
+  the change is in the split policy, not the protocol; it needs a grid choice
+  that keeps both bands above MIN_BLOCK, and at 512 cubed and up the copy is
+  under 10% of the call, so the win is mostly at the small end.
+- **Work stealing.** The split is static and even. A block that starts late
+  (a worker the scheduler ran last) is not taken over by an idle one. With 4-8
+  blocks per call and 0.3-4 ms of work each, the tail is a few percent.
+- **Concurrency.** The queues are per type per process, so one threaded product
+  at a time. Making that safe needs a call id in every message and a worker that
+  re-queues a job it does not own; Goose has no locks, and the library has no
+  place to put a policy.
+- **Real Intel numbers.** As with §15, everything here is measured on an M3 Pro.
+  The pool's shape does not depend on the ISA, but the 8-worker knee does.

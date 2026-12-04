@@ -16,6 +16,7 @@
 import std;
 import os;
 import tensor from "../tensor";
+import mt from "../mt";
 
 let REPEAT = 5;
 
@@ -77,7 +78,10 @@ fn best_bcast(rows: i64, cols: i64, iters: i64) -> f64 {
     return gbs(12.0 * (rows as f64) * (cols as f64) * (iters as f64), best);
 }
 
-fn best_transb(m: i64, k: i64, n: i64, iters: i64) -> f64 {
+// `threaded` switches the same product to the pool in `mt/`. The table keeps
+// both, because the gap between them is the point: one call moves the operands
+// across a thread boundary, and at these sizes that is a tenth of the arithmetic.
+fn best_transb(m: i64, k: i64, n: i64, iters: i64, threaded: bool) -> f64 {
     var a = tensor::buffer<f32>();
     var b = tensor::buffer<f32>();
     var c = tensor::buffer<f32>();
@@ -90,14 +94,17 @@ fn best_transb(m: i64, k: i64, n: i64, iters: i64) -> f64 {
     var best = 1.0e30;
     for round in REPEAT {
         let t = clock();
-        for it in iters { tensor::matmul_transb_into(cv, av, bv); }
+        for it in iters {
+            if threaded { mt::matmul_transb_into(cv, av, bv); }
+            else { tensor::matmul_transb_into(cv, av, bv); }
+        }
         let dt = clock() - t;
         if dt < best { best = dt; }
     }
     return 2.0 * (m as f64) * (n as f64) * (k as f64) * (iters as f64) / best / 1.0e9;
 }
 
-fn best_matmul(m: i64, k: i64, n: i64, iters: i64) -> f64 {
+fn best_matmul(m: i64, k: i64, n: i64, iters: i64, threaded: bool) -> f64 {
     var a = tensor::buffer<f32>();
     var b = tensor::buffer<f32>();
     var c = tensor::buffer<f32>();
@@ -110,7 +117,10 @@ fn best_matmul(m: i64, k: i64, n: i64, iters: i64) -> f64 {
     var best = 1.0e30;
     for round in REPEAT {
         let t = clock();
-        for it in iters { tensor::matmul_into(cv, av, bv); }
+        for it in iters {
+            if threaded { mt::matmul_into(cv, av, bv); }
+            else { tensor::matmul_into(cv, av, bv); }
+        }
         let dt = clock() - t;
         if dt < best { best = dt; }
     }
@@ -263,11 +273,21 @@ fn main() {
     out("add_bcast_1024", best_bcast(1024, 1024, 5), "GB/s");
     out("sum_rows_1024", best_sum(1024, 1024, 10), "GB/s");
     out("dot_1m", best_dot(1 << 20, 20), "GB/s");
-    out("matmul_128", best_transb(128, 128, 128, 20), "GFLOP/s");
-    out("matmul_256", best_matmul(256, 256, 256, 5), "GFLOP/s");
-    out("matmul_512", best_matmul(512, 512, 512, 2), "GFLOP/s");
-    out("transb_256", best_transb(256, 256, 256, 5), "GFLOP/s");
-    out("transb_512", best_transb(512, 512, 512, 2), "GFLOP/s");
+    out("matmul_128", best_transb(128, 128, 128, 20, false), "GFLOP/s");
+    out("matmul_256", best_matmul(256, 256, 256, 5, false), "GFLOP/s");
+    out("matmul_512", best_matmul(512, 512, 512, 2, false), "GFLOP/s");
+    out("transb_256", best_transb(256, 256, 256, 5, false), "GFLOP/s");
+    out("transb_512", best_transb(512, 512, 512, 2, false), "GFLOP/s");
+    out("transb_1024", best_transb(1024, 1024, 1024, 1, false), "GFLOP/s");
+    // The pool: 8 workers by default, and one shape that declines it.
+    out("matmul_512_mt", best_matmul(512, 512, 512, 2, true), "GFLOP/s");
+    out("transb_256_mt", best_transb(256, 256, 256, 5, true), "GFLOP/s");
+    out("transb_512_mt", best_transb(512, 512, 512, 2, true), "GFLOP/s");
+    out("transb_1024_mt", best_transb(1024, 1024, 1024, 1, true), "GFLOP/s");
+    // m = 1: a decode step. Memory-bound, so `mt` falls back to the serial
+    // kernel and the two rows match to the last digit.
+    out("transb_token", best_transb(1, 4096, 4096, 5, false), "GFLOP/s");
+    out("transb_token_mt", best_transb(1, 4096, 4096, 5, true), "GFLOP/s");
     out("softmax_256", best_softmax(256, 256, 10), "GB/s");
     out("half_decode_1m", best_half_decode(1 << 20, 20), "GB/s");
     out("half_encode_1m", best_half_encode(1 << 20, 20), "GB/s");

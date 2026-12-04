@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.6.0
+
+The matrix products on a thread pool, in a package of their own.
+
+Goose threads share no memory: a worker is a separate program with its own data
+stacks and its own copy of every global, and values cross only through a typed
+queue, which copies a *flat* value. So a worker cannot be handed the caller's
+buffer -- it is handed a copy of the block it needs, computes into a local block,
+and sends that back. That shapes everything here: the split axis duplicates the
+smaller operand, the pool shrinks when one copy of it is too large, and a
+product that moves more bytes than it can amortise declines the pool entirely.
+
+### Added
+
+- `mt/`, a second package: `mt::matmul_into` and `mt::matmul_transb_into` with
+  the same contract as `tensor`'s, `mt::set_threads` / `mt::num_threads`, and
+  `mt::threaded_calls` so a caller can see whether the pool was taken.
+- `tests/mt_test.goose`, 37 check groups: every block boundary against the
+  serial operator with `==`, an all-ones product checked against arithmetic
+  rather than against the other path, the shapes that must decline the pool, a
+  pool of one, and a second call after a first one to prove no message is left in
+  a queue.
+
+### Why a separate package, and not a flag
+
+A Goose program holding a `thread_fn` that uses a queue cannot be run by
+`goose run` at all: TinyCC cannot place thread-local storage, and the backend
+rejects the program before it knows what is reachable -- a `thread_fn` nothing
+calls is harmless, a queue in one is not. In `tensor/` that took `goose run` away
+from every user of the package, including its own unit tests. So the pool is its
+own package: importing it is a statement that the program builds with
+`goose build`, and `tensor` keeps its edit-run loop.
+
+### Measured
+
+M3 Pro, single thread against eight workers, `goose build`, best of three:
+
+| path | shape | serial | 8 workers | |
+|---|---|---|---|---|
+| `matmul_transb_into` | 256 cubed | 22.5 GFLOP/s | 49.3 | 2.19x |
+| `matmul_transb_into` | 512 cubed | 17.8 | 63.8 | 3.58x |
+| `matmul_transb_into` | 1024 cubed | 15.4 | 60.7 | 3.94x |
+| `matmul_into` | 512 cubed | 12.8 | 38.4 | 2.99x |
+| `matmul_transb_into` | 1x4096x4096 | 12.1 | 12.1 | declines |
+
+A single-token projection moves 200 MB to do 33 MFLOP. Before the
+arithmetic-to-bytes test in `worth_it`, the pool made it three times slower (4.4
+against 12.2 GFLOP/s); it now declines and runs the serial kernel unchanged. Auto stops at eight workers, not `hardware_threads()`: past
+that the memory system saturates, and on a hybrid CPU the extra cores are
+efficiency cores.
+
 ## 0.5.0
 
 Explicit vector kernels, and one answer on every instruction set.

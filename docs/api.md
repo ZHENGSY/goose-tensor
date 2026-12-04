@@ -1,6 +1,7 @@
 # API reference
 
-Everything in `namespace tensor`. Anything not listed here is internal and may
+Everything in `namespace tensor`, plus the second package in `mt/` (its own
+`namespace mt`). Anything not listed here is internal and may
 change without a version bump: `Run`, `Run1`, `Plan`, `run_base`, `run_base1`,
 `plan_reduce`, `accumulate`, `seed_regions`, `update_max`, `update_min`, `flat`,
 `lin_offset`, `fail`.
@@ -216,6 +217,36 @@ propagated. If a region is all NaN, the result is the seeded first element.
 `bmm` has no flat-dot shortcut on purpose: in a `(batch,k,n)` operand the `k`
 axis is the middle one, so its stride is `n`, not 1. The reference loop walks it
 through strides.
+
+## mt/ -- the thread pool
+
+A separate package, `import mt from "../mt"`, with the same two products and the
+same contract. It is separate because a Goose program holding a `thread_fn` that
+uses a queue cannot be run by `goose run` -- TinyCC cannot place thread-local
+storage -- and that would take the edit-run loop away from every user of
+`tensor`, including its own tests. A program that imports `mt` is a program that
+builds with `goose build`.
+
+| function | notes |
+|---|---|
+| `matmul_into(dst&, a, b)` | same as `tensor::matmul_into`; serial fallback when the pool cannot help |
+| `matmul_transb_into(dst&, a, b)` | same as `tensor::matmul_transb_into` |
+| `set_threads(n)` | `0` (default) asks the machine; capped at 16, and at 8 for auto |
+| `num_threads()` | the count a call would use, before the shape caps it |
+| `threaded_calls()` | calls that actually took the pool, for tests and for callers who want to check |
+| `reset_threaded_calls()` | |
+
+The fallback is total, not partial: a non-contiguous view, a shape below
+`MIN_WORK` multiply-adds, a product that moves more bytes than it can amortise
+(`worth_it` requires two multiply-adds per byte), or a pool of one all hand the
+call to the serial operator, which validates and runs exactly as it would have.
+Results are bit-identical to the serial path either way: a block is the same
+kernel over the same `k` order, only its origin moves. `tests/mt_test.goose`
+compares with `==`, not a tolerance.
+
+One call at a time. The queues are one per type for the whole process, so two
+threads calling these concurrently would mix their operands. Nothing in the
+package is thread-safe, and Goose has no locks to make it so.
 
 ## linalg.goose
 

@@ -46,10 +46,13 @@ def main(gpath, rpath):
         ratio = "%.2fx" % (gv[0] / rv[0]) if gv and rv else "-"
         print("%-*s %s %s %8s  %s" % (w, name, gs, rs, ratio, unit))
     print()
-    print("goose is single-threaded and scalar/NEON; numpy is single-threaded")
-    print("but its matmul dispatches to Accelerate, which uses AMX on Apple")
-    print("silicon. Treat the GB/s rows as the like-for-like comparison and")
-    print("the matmul rows as 'distance to the hardware accelerator'.")
+    print("goose rows are single-threaded unless the name ends in _mt, which is")
+    print("the pool in mt/ over the same kernels. Those have no numpy column:")
+    print("comparing them against single-threaded BLAS would be a claim about")
+    print("threads, not about code. numpy's matmul itself dispatches to")
+    print("Accelerate, which uses AMX on Apple silicon, so read the matmul rows")
+    print("as 'distance to the hardware accelerator' and the GB/s rows -- which")
+    print("are not BLAS -- as the like-for-like comparison.")
 
 
 if __name__ == "__main__":
