@@ -18,6 +18,11 @@
 // The kernels are public: a caller with a flat buffer can use them directly,
 // and they are the seam a C or hand-written vector implementation replaces
 // without touching the view layer.
+//
+// Every read-only parameter is `const T[:]`. That is what lets a layer built on
+// this package call a kernel with a slice out of a `const` value -- a mutable
+// `T[:]` parameter cannot be filled from one. A `const T[:]` parameter still
+// accepts a mutable slice, so no caller is restricted by it.
 
 namespace tensor;
 
@@ -25,31 +30,31 @@ import std;
 
 // --- elementwise binary ------------------------------------------------------
 
-checkfree simd fn add_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn add_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len { dst[i] = a[i] + b[i]; }
 }
 
-checkfree simd fn sub_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn sub_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len { dst[i] = a[i] - b[i]; }
 }
 
-checkfree simd fn mul_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn mul_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len { dst[i] = a[i] * b[i]; }
 }
 
-checkfree simd fn div_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn div_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len { dst[i] = a[i] / b[i]; }
 }
 
-checkfree simd fn maximum_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn maximum_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len {
@@ -59,7 +64,7 @@ checkfree simd fn maximum_k<T>(dst: T[:], a: T[:], b: T[:]) {
     }
 }
 
-checkfree simd fn minimum_k<T>(dst: T[:], a: T[:], b: T[:]) {
+checkfree simd fn minimum_k<T>(dst: T[:], a: const T[:], b: const T[:]) {
     assert(dst.len == a.len);
     assert(a.len == b.len);
     for i in dst.len {
@@ -75,42 +80,42 @@ checkfree simd fn fill_k<T>(dst: T[:], v: T) {
     for i in dst.len { dst[i] = v; }
 }
 
-checkfree simd fn copy_k<T>(dst: T[:], src: T[:]) {
+checkfree simd fn copy_k<T>(dst: T[:], src: const T[:]) {
     assert(dst.len == src.len);
     for i in dst.len { dst[i] = src[i]; }
 }
 
-checkfree simd fn neg_k<T>(dst: T[:], a: T[:]) {
+checkfree simd fn neg_k<T>(dst: T[:], a: const T[:]) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = -a[i]; }
 }
 
-checkfree simd fn abs_k<T>(dst: T[:], a: T[:]) {
+checkfree simd fn abs_k<T>(dst: T[:], a: const T[:]) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = abs(a[i]); }
 }
 
-checkfree simd fn add_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn add_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = a[i] + s; }
 }
 
-checkfree simd fn sub_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn sub_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = a[i] - s; }
 }
 
-checkfree simd fn mul_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn mul_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = a[i] * s; }
 }
 
-checkfree simd fn div_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn div_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len { dst[i] = a[i] / s; }
 }
 
-checkfree simd fn max_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn max_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len {
         let x = a[i];
@@ -118,7 +123,7 @@ checkfree simd fn max_scalar_k<T>(dst: T[:], a: T[:], s: T) {
     }
 }
 
-checkfree simd fn min_scalar_k<T>(dst: T[:], a: T[:], s: T) {
+checkfree simd fn min_scalar_k<T>(dst: T[:], a: const T[:], s: T) {
     assert(dst.len == a.len);
     for i in dst.len {
         let x = a[i];
@@ -126,7 +131,7 @@ checkfree simd fn min_scalar_k<T>(dst: T[:], a: T[:], s: T) {
     }
 }
 
-checkfree simd fn clamp_k<T>(dst: T[:], a: T[:], lo: T, hi: T) {
+checkfree simd fn clamp_k<T>(dst: T[:], a: const T[:], lo: T, hi: T) {
     assert(dst.len == a.len);
     for i in dst.len {
         let x = a[i];
@@ -135,7 +140,7 @@ checkfree simd fn clamp_k<T>(dst: T[:], a: T[:], lo: T, hi: T) {
 }
 
 // dst += alpha * x, in place: the update at the base of every accumulation loop.
-checkfree simd fn axpy_k<T>(dst: T[:], x: T[:], alpha: T) {
+checkfree simd fn axpy_k<T>(dst: T[:], x: const T[:], alpha: T) {
     assert(dst.len == x.len);
     for i in dst.len { dst[i] += x[i] * alpha; }
 }
@@ -149,7 +154,7 @@ checkfree simd fn axpy_k<T>(dst: T[:], x: T[:], alpha: T) {
 // The loop condition is `i + 3 < n`, not `i < n / 4 * 4`: `checkfree` proves a
 // bounds check away only from a fact it can see, and the condition states
 // exactly the fact the four loads need.
-checkfree fn dot_k<T>(a: T[:], b: T[:]) -> T {
+checkfree fn dot_k<T>(a: const T[:], b: const T[:]) -> T {
     assert(a.len == b.len);
     let n = a.len;
     var s0 = default<T>();
@@ -171,13 +176,13 @@ checkfree fn dot_k<T>(a: T[:], b: T[:]) -> T {
     return (s0 + s1) + (s2 + s3);
 }
 
-checkfree fn sum_k<T>(a: T[:]) -> T {
+checkfree fn sum_k<T>(a: const T[:]) -> T {
     var s = default<T>();
     for i in a.len { s += a[i]; }
     return s;
 }
 
-checkfree fn max_k<T>(a: T[:]) -> T {
+checkfree fn max_k<T>(a: const T[:]) -> T {
     assert(a.len > 0);
     var m = a[0];
     for i in 1..a.len {
@@ -187,7 +192,7 @@ checkfree fn max_k<T>(a: T[:]) -> T {
     return m;
 }
 
-checkfree fn min_k<T>(a: T[:]) -> T {
+checkfree fn min_k<T>(a: const T[:]) -> T {
     assert(a.len > 0);
     var m = a[0];
     for i in 1..a.len {
@@ -198,7 +203,7 @@ checkfree fn min_k<T>(a: T[:]) -> T {
 }
 
 // Index of the largest element; the first one wins on a tie.
-checkfree fn argmax_k<T>(a: T[:]) -> i64 {
+checkfree fn argmax_k<T>(a: const T[:]) -> i64 {
     assert(a.len > 0);
     var best: i64 = 0;
     var m = a[0];

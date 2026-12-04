@@ -4,6 +4,35 @@ All notable changes to this package. The API is destination-passing and
 pre-1.0: a minor version may rename or reshape functions, and `docs/api.md` is
 the reference for the current surface.
 
+## 0.2.1
+
+Enables a specialised layer to sit on this package without a second copy of any
+loop. Extracted from building [`goose-llm`](../goose-llm), which is the first
+consumer.
+
+### Added
+
+- `matmul_flat_k` and `matmul_transb_flat_k`: the inner loops of both products,
+  over contiguous slices with explicit sizes. `matmul_into` and
+  `matmul_transb_into` call them on a fully contiguous input, so a caller with a
+  flat buffer reaches the kernel without constructing a view and there is still
+  one implementation of each loop.
+
+### Changed
+
+- Every read-only kernel parameter is `const T[:]`. A layer holding a
+  `const Tensor&` cannot produce a mutable slice, so it could not call these
+  kernels at all; `const T[:]` accepts both a mutable and a read-only argument,
+  so no existing caller is affected. The `checkfree` proofs are unchanged.
+- Elementwise operators split their contiguous fast path into the flat kernel
+  call rather than an inline loop, with no change in the measured rate.
+
+### Fixed
+
+- `buffer.goose` claimed a `Buffer` cannot be returned from a function or nested
+  in another struct. Both are expressible — `spike/10` returns one across a
+  package boundary and `spike/09` nests one — and the note now says so.
+
 ## 0.2.0
 
 Production pass: the operator set is complete enough for a real computation, the

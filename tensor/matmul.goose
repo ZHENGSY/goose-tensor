@@ -25,6 +25,75 @@ fn can_matmul<T>(a: View<T>, b: View<T>) -> bool {
     return a.rank == 2 && b.rank == 2 && a.shape[1] == b.shape[0];
 }
 
+// --- flat entry points -------------------------------------------------------
+//
+// A caller that already holds a contiguous buffer does not need a view to run a
+// product. These two are the same loops the view operators use once their
+// strides are known to be unit, exposed so a layer built on top of this package
+// (an inference engine with fixed f32 tensors) reaches the kernel directly: no
+// view is built, no stride is consulted, and there is still one implementation
+// of each inner loop.
+
+// dst (m, n) = a (m, k) @ b (k, n); all three contiguous, row-major, and `dst`
+// must not alias an input.
+fn matmul_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
+    if m < 0 || k < 0 || n < 0 { fail("matmul: negative dimension"); }
+    if a.len != m * k || b.len != k * n || dst.len != m * n {
+        fail(str("matmul: length mismatch for ", m, "x", k, " by ", k, "x", n));
+    }
+    for i in m {
+        let abase = i * k;
+        let dbase = i * n;
+        var j: i64 = 0;
+        // Four output columns in flight: one `a` value feeds four accumulators
+        // and the four `b` loads share a cache line.
+        while j + 3 < n {
+            var e0 = default<T>();
+            var e1 = default<T>();
+            var e2 = default<T>();
+            var e3 = default<T>();
+            for p in k {
+                let aip = a[abase + p];
+                let brow = p * n + j;
+                e0 += aip * b[brow];
+                e1 += aip * b[brow + 1];
+                e2 += aip * b[brow + 2];
+                e3 += aip * b[brow + 3];
+            }
+            dst[dbase + j] = e0;
+            dst[dbase + j + 1] = e1;
+            dst[dbase + j + 2] = e2;
+            dst[dbase + j + 3] = e3;
+            j += 4;
+        }
+        while j < n {
+            var s = default<T>();
+            for p in k { s += a[abase + p] * b[p * n + j]; }
+            dst[dbase + j] = s;
+            j += 1;
+        }
+    }
+}
+
+// dst (m, n) = a (m, k) @ b (n, k)^T, with `b` in the (out, in) layout a GGUF
+// projection already has. Each output element is one contiguous dot product over
+// a weight row, so no transposed copy is made.
+fn matmul_transb_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], m: i64, k: i64, n: i64) {
+    if m < 0 || k < 0 || n < 0 { fail("matmul_transb: negative dimension"); }
+    if a.len != m * k || b.len != n * k || dst.len != m * n {
+        fail(str("matmul_transb: length mismatch for ", m, "x", k, " and ", n, "x", k));
+    }
+    for i in m {
+        let abase = i * k;
+        let arow = a[abase..abase + k];
+        let dbase = i * n;
+        for j in n {
+            let bbase = j * k;
+            dst[dbase + j] = dot_k(arow, b[bbase..bbase + k]);
+        }
+    }
+}
+
 fn matmul_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
     if a.rank != 2 { fail(str("matmul: left rank is ", a.rank, ", needs 2")); }
     if b.rank != 2 { fail(str("matmul: right rank is ", b.rank, ", needs 2")); }
@@ -39,48 +108,19 @@ fn matmul_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
         fail(str("matmul: destination is ", dst.shape[0], "x", dst.shape[1],
                  ", needs ", m, "x", n));
     }
-    let s0 = a.strides[0];
-    let s1 = a.strides[1];
-    let t0 = b.strides[0];
-    let t1 = b.strides[1];
-    let d0 = dst.strides[0];
-    let d1 = dst.strides[1];
-    // Dot form with four output columns in flight when both the right operand's
-    // row and the destination's row are unit-stride. One `a` value feeds four
-    // accumulators, and the four `b` loads share a cache line. Measured 2.4x the
-    // plain dot loop at 256^3.
-    if d1 == 1 && t1 == 1 && n >= 4 {
-        for i in m {
-            let abase = i * s0;
-            let dbase = i * d0;
-            var j: i64 = 0;
-            while j + 3 < n {
-                var e0 = default<T>();
-                var e1 = default<T>();
-                var e2 = default<T>();
-                var e3 = default<T>();
-                for p in k {
-                    let aip = a.data[abase + p * s1];
-                    let brow = p * t0 + j;
-                    e0 += aip * b.data[brow];
-                    e1 += aip * b.data[brow + 1];
-                    e2 += aip * b.data[brow + 2];
-                    e3 += aip * b.data[brow + 3];
-                }
-                dst.data[dbase + j] = e0;
-                dst.data[dbase + j + 1] = e1;
-                dst.data[dbase + j + 2] = e2;
-                dst.data[dbase + j + 3] = e3;
-                j += 4;
-            }
-            while j < n {
-                var s = default<T>();
-                for p in k { s += a.data[abase + p * s1] * b.data[p * t0 + j]; }
-                dst.data[dbase + j] = s;
-                j += 1;
-            }
-        }
+    // A fully contiguous product goes to the flat kernel, which is the same
+    // loop without stride arithmetic. The element-count checks keep a narrowed
+    // view -- contiguous strides but a shifted origin -- on the loop below.
+    if is_contiguous(a) && is_contiguous(b) && is_contiguous(dst) &&
+       a.data.len == m * k && b.data.len == k * n && dst.data.len == m * n {
+        matmul_flat_k(dst.data, a.data, b.data, m, k, n);
     } else {
+        let s0 = a.strides[0];
+        let s1 = a.strides[1];
+        let t0 = b.strides[0];
+        let t1 = b.strides[1];
+        let d0 = dst.strides[0];
+        let d1 = dst.strides[1];
         for i in m {
             let abase = i * s0;
             let dbase = i * d0;
@@ -110,9 +150,14 @@ fn matmul_transb_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
         fail(str("matmul_transb: destination is ", dst.shape[0], "x", dst.shape[1],
                  ", needs ", m, "x", n));
     }
-    let d0 = dst.strides[0];
-    let d1 = dst.strides[1];
-    if a.strides[1] == 1 && b.strides[1] == 1 {
+    if is_contiguous(a) && is_contiguous(b) && is_contiguous(dst) &&
+       a.data.len == m * k && b.data.len == n * k && dst.data.len == m * n {
+        matmul_transb_flat_k(dst.data, a.data, b.data, m, k, n);
+    } else if a.strides[1] == 1 && b.strides[1] == 1 {
+        // Rows are contiguous but a view is narrowed or the destination is
+        // strided: the same dot product, addressing through a stride.
+        let d0 = dst.strides[0];
+        let d1 = dst.strides[1];
         let s0 = a.strides[0];
         let t0 = b.strides[0];
         for i in m {

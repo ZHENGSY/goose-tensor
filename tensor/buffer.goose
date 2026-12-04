@@ -7,8 +7,9 @@
 //
 // The growable must be the last field (Goose allows one resizable field per
 // struct, and it must not be followed by anything whose address moves). A Buffer
-// cannot be returned from a function or copied; declare it where it lives and
-// pass it by reference, which is also how a loop reuses one allocation:
+// may be returned from a function and nested inside another struct; spike 10 and
+// spike 09 verify both. Pass it by reference when the callee is meant to grow the
+// caller's storage, which is also how a loop reuses one allocation:
 //
 //   var w = tensor::buffer<f32>();
 //   tensor::zeros(w, [128, 64]);
