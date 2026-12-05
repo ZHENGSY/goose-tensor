@@ -12,6 +12,10 @@ GOOSE=${GOOSE:-goose}
 fail() { echo "FAIL  $*"; exit 1; }
 
 echo "== typecheck =="
+# Any warning fails the run: they print into every consumer's build, and the
+# package is small enough that zero is a reachable target.
+warn=$("$GOOSE" check tensor.goose 2>&1 | grep -c "warning:" || true)
+[ "$warn" -eq 0 ] || fail "$warn warnings in the package"
 "$GOOSE" check tensor.goose || fail "tensor.goose"
 "$GOOSE" check mt.goose || fail "mt.goose"
 

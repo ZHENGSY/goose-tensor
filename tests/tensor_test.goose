@@ -34,6 +34,144 @@ fn near64(a: f64, b: f64) -> bool {
     return abs(a - b) <= 0.000000001;
 }
 
+
+// Two f32 slices hold the same bits. Used instead of `near`, because the class
+// of bug below is a one-ulp difference that a tolerance hides by construction.
+fn bit_same(a: f32[:], b: f32[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len { if a[i] != b[i] { return false; } }
+    return true;
+}
+
+// --- path equivalence --------------------------------------------------------
+//
+// Every operator with more than one physical route must give the same answer on
+// each of them. This family exists because it caught two: softmax normalised by
+// a reciprocal on the kernel path and by a division on the strided one, and
+// `dot` / `sum_all` used a four-stream tree when contiguous but one accumulator
+// when not. Both land within a ulp, so every `near` check above passed while
+// the result depended on how the caller built the view -- which is exactly the
+// promise the package makes and the README repeats.
+
+fn path_equivalence() {
+    let rows: i64 = 16;
+    let cols: i64 = 64;
+    var src: f32[>..] = [];
+    src.resize(rows * cols, 0.0);
+    for i in rows * cols { src[i] = ((i * 37) % 2000) as f32 / 100.0 - 10.0; }
+    var sv = tensor::contiguous(src[..], [rows, cols]);
+
+    // softmax: flat kernel, stride-2 last axis (reference loop), and unit-stride
+    // rows that are not consecutive (one kernel call per region).
+    var d1: f32[>..] = []; d1.resize(rows * cols, 0.0);
+    var d2: f32[>..] = []; d2.resize(rows * cols * 2, 0.0);
+    var d3: f32[>..] = []; d3.resize(rows * (cols + 3), 0.0);
+    var v1 = tensor::contiguous(d1[..], [rows, cols]);
+    var v2 = tensor::view_of(d2[..], [rows, cols], [2 * cols, 2]);
+    var v3 = tensor::view_of(d3[..], [rows, cols], [cols + 3, 1]);
+    tensor::softmax_axis_into(v1, sv, 1);
+    tensor::softmax_axis_into(v2, sv, 1);
+    tensor::softmax_axis_into(v3, sv, 1);
+    var e2: f32[>..] = []; e2.resize(rows * cols, 0.0);
+    var e3: f32[>..] = []; e3.resize(rows * cols, 0.0);
+    var c2 = tensor::contiguous(e2[..], [rows, cols]);
+    var c3 = tensor::contiguous(e3[..], [rows, cols]);
+    tensor::copy_into(c2, v2);
+    tensor::copy_into(c3, v3);
+    check("softmax: contiguous and stride-2 agree bit for bit", bit_same(d1[..], e2[..]));
+    check("softmax: contiguous and row-padded agree bit for bit", bit_same(d1[..], e3[..]));
+
+    var g1: f32[>..] = []; g1.resize(1000, 0.0);
+    for i in 1000 { g1[i] = ((i * 17) % 700) as f32 / 100.0 - 3.0; }
+    var g2: f32[>..] = []; g2.resize(2000, 0.0);
+    for i in 1000 { g2[i * 2] = g1[i]; }
+    let ga = tensor::contiguous(g1[..], [1000]);
+    let gb = tensor::view_of(g2[..], [1000], [2]);
+    check("dot: contiguous and strided agree bit for bit",
+          tensor::dot(ga, ga) == tensor::dot(gb, gb));
+    check("sum_all: contiguous and strided agree bit for bit",
+          tensor::sum_all(ga) == tensor::sum_all(gb));
+    check("max_all: contiguous and strided agree", tensor::max_all(ga) == tensor::max_all(gb));
+    check("min_all: contiguous and strided agree", tensor::min_all(ga) == tensor::min_all(gb));
+
+    // A reduction over axis 0 of a matrix, and the same elements reduced over
+    // axis 1 of its transpose: one traversal order, two stride sets.
+    var r1: f32[>..] = []; r1.resize(cols, 0.0);
+    var r2: f32[>..] = []; r2.resize(cols, 0.0);
+    var rr1 = tensor::contiguous(r1[..], [cols]);
+    var rr2 = tensor::contiguous(r2[..], [cols]);
+    tensor::sum_axis_into(rr1, sv, 0);
+    tensor::sum_axis_into(rr2, tensor::transpose(sv), 1);
+    check("sum: axis 0 of a matrix and axis 1 of its transpose agree",
+          bit_same(r1[..], r2[..]));
+
+    // One batch through `bmm` and the same product through `matmul`.
+    var x: f32[>..] = []; x.resize(3 * 4, 0.0);
+    var w: f32[>..] = []; w.resize(4 * 5, 0.0);
+    for i in 12 { x[i] = (i % 5) as f32 * 0.25; }
+    for i in 20 { w[i] = (i % 7) as f32 * 0.125; }
+    var y1: f32[>..] = []; y1.resize(15, 0.0);
+    var y2: f32[>..] = []; y2.resize(15, 0.0);
+    var xv = tensor::contiguous(x[..], [3, 4]);
+    var wv = tensor::contiguous(w[..], [4, 5]);
+    var q1 = tensor::contiguous(y1[..], [3, 5]);
+    tensor::matmul_into(q1, xv, wv);
+    var xb = tensor::reshape(xv, [1, 3, 4]);
+    var wb = tensor::reshape(wv, [1, 4, 5]);
+    var q2 = tensor::contiguous(y2[..], [3, 5]);
+    var yb = tensor::reshape(q2, [1, 3, 5]);
+    tensor::bmm_into(yb, xb, wb);
+    check("bmm over one batch equals matmul bit for bit", bit_same(y1[..], y2[..]));
+
+    // `linear` fuses the projection and its bias. It must equal the two
+    // operators it replaces, not merely approximate them.
+    var lx: f32[>..] = []; lx.resize(16 * 24, 0.0);
+    for i in 16 * 24 { lx[i] = (i % 13) as f32 * 0.75 - 4.0; }
+    var lw: f32[>..] = []; lw.resize(20 * 24, 0.0);
+    for i in 20 * 24 { lw[i] = (i % 11) as f32 * 0.5 - 2.0; }
+    var lb: f32[>..] = []; lb.resize(20, 0.0);
+    for i in 20 { lb[i] = (i % 7) as f32 * 0.25; }
+    var l1: f32[>..] = []; l1.resize(16 * 20, 0.0);
+    var l2: f32[>..] = []; l2.resize(16 * 20, 0.0);
+    var lxv = tensor::contiguous(lx[..], [16, 24]);
+    var lwv = tensor::contiguous(lw[..], [20, 24]);
+    var lbv = tensor::contiguous(lb[..], [20]);
+    var lo1 = tensor::contiguous(l1[..], [16, 20]);
+    var lo2 = tensor::contiguous(l2[..], [16, 20]);
+    tensor::linear_into(lo1, lxv, lwv, lbv);
+    tensor::matmul_transb_into(lo2, lxv, lwv);
+    for i in 16 { for j in 20 { l2[i * 20 + j] += lb[j]; } }
+    check("linear equals matmul_transb plus a bias add bit for bit",
+          bit_same(l1[..], l2[..]));
+
+    // Transcendentals: the same values through the flat path and through the
+    // per-run path. Both call the same libm function on the same input, so the
+    // only possible difference is the address arithmetic -- which is exactly
+    // what the contiguous path was added to avoid, not to change.
+    var t1: f32[>..] = []; t1.resize(rows * cols, 0.0);
+    for i in rows * cols { t1[i] = (i % 50) as f32 / 10.0 + 0.5; }
+    var ts = tensor::contiguous(t1[..], [rows, cols]);
+    var t2: f32[>..] = []; t2.resize(rows * cols * 2, 0.0);
+    for i in rows * cols { t2[i * 2] = t1[i]; }
+    var tss = tensor::view_of(t2[..], [rows, cols], [2 * cols, 2]);
+    var td1: f32[>..] = []; td1.resize(rows * cols, 0.0);
+    var td2: f32[>..] = []; td2.resize(rows * cols, 0.0);
+    var tv1 = tensor::contiguous(td1[..], [rows, cols]);
+    var tv2 = tensor::contiguous(td2[..], [rows, cols]);
+    tensor::exp_into(tv1, ts);
+    tensor::exp_into(tv2, tss);
+    check("exp: contiguous and strided source agree bit for bit",
+          bit_same(td1[..], td2[..]));
+    tensor::sqrt_into(tv1, ts);
+    tensor::sqrt_into(tv2, tss);
+    check("sqrt: contiguous and strided source agree bit for bit",
+          bit_same(td1[..], td2[..]));
+    tensor::tanh_into(tv1, ts);
+    tensor::tanh_into(tv2, tss);
+    check("tanh: contiguous and strided source agree bit for bit",
+          bit_same(td1[..], td2[..]));
+}
+
 fn main() {
     // --- construction, indexing, contiguity ---------------------------------
     var a: f32[6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -569,6 +707,8 @@ fn main() {
     tensor::half_encode_into(av2, fv2);
     let d = tensor::half_dot(av2, av2);
     check("half dot of [0.5,1,-0.5,2] with itself is 5.5", near(d, 5.5));
+
+    path_equivalence();
 
     print(passed, " passed, ", failed, " failed");
     if failed > 0 { exit(1); }

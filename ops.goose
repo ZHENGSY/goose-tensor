@@ -513,32 +513,106 @@ fn clamp_into<T>(dst: View<T>&, a: View<T>, lo: T, hi: T) {
 //
 // These are generic but only instantiate for floating-point element types: a
 // call with an integer view fails to compile at the instantiation, which is how
-// Goose reports "no such operation for i32". They are not in kernels.goose
-// because a libm call per element leaves nothing for the vectorizer, so there is
-// no flat-kernel path to win.
+// Goose reports "no such operation for i32". A libm call per element leaves
+// nothing for the vectoriser, so there is no C kernel -- but there is a
+// contiguous path, and it matters: `at_linear` is two O(rank) divisions per
+// element, which on a contiguous 1024x1024 measured 3.8x the cost of `exp`
+// itself and 21x the cost of `sqrt`. The dispatch is `relu_into`'s.
 
 fn sqrt_into<T>(dst: View<T>&, a: View<T>) {
     if !same_shape(dst, a) { fail("sqrt: shapes must match"); }
     let n = numel(dst);
-    for i in n { dst.data[at_linear(dst, i)] = sqrt(a.data[at_linear(a, i)]); }
+    if n == 0 { return; }
+    if is_contiguous(dst) && is_contiguous(a) {
+        sqrt_k(dst.data[..n], a.data[..n]);
+        return;
+    }
+    let r = dst.rank;
+    let inner = dst.shape[r - 1];
+    let sa = a.strides[r - 1];
+    let sd = dst.strides[r - 1];
+    for o in n / inner {
+        let q = run_base1(dst, a, o);
+        if sd == 1 && sa == 1 {
+            sqrt_k(dst.data[q.dd..q.dd + inner], a.data[q.da..q.da + inner]);
+        } else {
+            for i in inner {
+                dst.data[q.dd + i * sd] = sqrt(a.data[q.da + i * sa]);
+            }
+        }
+    }
 }
 
 fn exp_into<T>(dst: View<T>&, a: View<T>) {
     if !same_shape(dst, a) { fail("exp: shapes must match"); }
     let n = numel(dst);
-    for i in n { dst.data[at_linear(dst, i)] = exp(a.data[at_linear(a, i)]); }
+    if n == 0 { return; }
+    if is_contiguous(dst) && is_contiguous(a) {
+        exp_k(dst.data[..n], a.data[..n]);
+        return;
+    }
+    let r = dst.rank;
+    let inner = dst.shape[r - 1];
+    let sa = a.strides[r - 1];
+    let sd = dst.strides[r - 1];
+    for o in n / inner {
+        let q = run_base1(dst, a, o);
+        if sd == 1 && sa == 1 {
+            exp_k(dst.data[q.dd..q.dd + inner], a.data[q.da..q.da + inner]);
+        } else {
+            for i in inner {
+                dst.data[q.dd + i * sd] = exp(a.data[q.da + i * sa]);
+            }
+        }
+    }
 }
 
 fn log_into<T>(dst: View<T>&, a: View<T>) {
     if !same_shape(dst, a) { fail("log: shapes must match"); }
     let n = numel(dst);
-    for i in n { dst.data[at_linear(dst, i)] = log(a.data[at_linear(a, i)]); }
+    if n == 0 { return; }
+    if is_contiguous(dst) && is_contiguous(a) {
+        log_k(dst.data[..n], a.data[..n]);
+        return;
+    }
+    let r = dst.rank;
+    let inner = dst.shape[r - 1];
+    let sa = a.strides[r - 1];
+    let sd = dst.strides[r - 1];
+    for o in n / inner {
+        let q = run_base1(dst, a, o);
+        if sd == 1 && sa == 1 {
+            log_k(dst.data[q.dd..q.dd + inner], a.data[q.da..q.da + inner]);
+        } else {
+            for i in inner {
+                dst.data[q.dd + i * sd] = log(a.data[q.da + i * sa]);
+            }
+        }
+    }
 }
 
 fn tanh_into<T>(dst: View<T>&, a: View<T>) {
     if !same_shape(dst, a) { fail("tanh: shapes must match"); }
     let n = numel(dst);
-    for i in n { dst.data[at_linear(dst, i)] = tanh(a.data[at_linear(a, i)]); }
+    if n == 0 { return; }
+    if is_contiguous(dst) && is_contiguous(a) {
+        tanh_k(dst.data[..n], a.data[..n]);
+        return;
+    }
+    let r = dst.rank;
+    let inner = dst.shape[r - 1];
+    let sa = a.strides[r - 1];
+    let sd = dst.strides[r - 1];
+    for o in n / inner {
+        let q = run_base1(dst, a, o);
+        if sd == 1 && sa == 1 {
+            tanh_k(dst.data[q.dd..q.dd + inner], a.data[q.da..q.da + inner]);
+        } else {
+            for i in inner {
+                dst.data[q.dd + i * sd] = tanh(a.data[q.da + i * sa]);
+            }
+        }
+    }
 }
 
 // --- dot ---------------------------------------------------------------------
@@ -552,7 +626,25 @@ fn dot<T>(a: View<T>, b: View<T>) -> T {
     if is_contiguous(a) && is_contiguous(b) {
         return dot_k(flat(a, n), flat(b, n));
     }
-    var s = default<T>();
-    for i in n { s += a.data[at_linear(a, i)] * b.data[at_linear(b, i)]; }
-    return s;
+    // The same four-stream tree as `dot_run`, so a strided view and a
+    // contiguous one return the same bits: a layout changes the address
+    // arithmetic, never the summation. A single accumulator here would be a
+    // different tree, and `sum` would depend on how the caller built the view.
+    var s0 = default<T>();
+    var s1 = default<T>();
+    var s2 = default<T>();
+    var s3 = default<T>();
+    var i: i64 = 0;
+    while i + 3 < n {
+        s0 += a.data[at_linear(a, i)] * b.data[at_linear(b, i)];
+        s1 += a.data[at_linear(a, i + 1)] * b.data[at_linear(b, i + 1)];
+        s2 += a.data[at_linear(a, i + 2)] * b.data[at_linear(b, i + 2)];
+        s3 += a.data[at_linear(a, i + 3)] * b.data[at_linear(b, i + 3)];
+        i += 4;
+    }
+    while i < n {
+        s0 += a.data[at_linear(a, i)] * b.data[at_linear(b, i)];
+        i += 1;
+    }
+    return (s0 + s1) + (s2 + s3);
 }

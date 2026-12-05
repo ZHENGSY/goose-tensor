@@ -121,9 +121,13 @@ fn softmax_axis_into<T>(dst: View<T>&, src: View<T>, axis: i64) {
             dst.data[dbase + i * da] = e;
             s += e;
         }
+        // The same reciprocal the kernel above uses, and for the same reason:
+        // `x / s` and `x * (1/s)` do not round alike, and this path must agree
+        // with the kernel bit for bit or the result depends on the layout.
+        let inv = (1.0 as T) / s;
         for i in len {
             let o = dbase + i * da;
-            dst.data[o] = dst.data[o] / s;
+            dst.data[o] = dst.data[o] * inv;
         }
     }
 }

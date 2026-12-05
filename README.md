@@ -8,15 +8,39 @@ caller-provided destination. The library never allocates and never frees; the on
 owning type, `Buffer<T>`, grows only inside an explicit `zeros`, `filled` or
 `reserve` call.
 
-Status: **v0.6.0**, 131 unit checks, 37 threaded-vs-serial check groups, 508
-cross-checks plus an exhaustive f16 check against NumPy, benchmarked against
-NumPy in both [columns](#performance). Explicit NEON and SSE2/AVX2 kernels, no
-BLAS; a thread pool in `mt/` for the matrix products, 2-3.7x over the serial
-kernels.
+Status: **v0.7.0**, 143 unit checks -- 12 of them path-equivalence, the same
+operator through every physical route compared with `==` -- 37
+threaded-vs-serial check groups, 508 cross-checks plus an exhaustive f16 check
+against NumPy, benchmarked against NumPy in both [columns](#performance).
+Explicit NEON and SSE2/AVX2 kernels, no BLAS; a thread pool in `mt.goose` over
+the same kernels, 2-4x the serial products.
+
+## Installing
+
+A package is a directory whose entry file is named after the package, and the
+name is the one the root imports it by. So this repository *is* the package
+`tensor`: `tensor.goose` sits at the root, and `mt.goose` beside it is the module
+`tensor.mt`.
+
+```goose
+import tensor from "ZHENGSY/goose-tensor@v0.7.0";   // the serial package
+import tensor.mt;                                    // optional: the thread pool
+```
+
+A git source needs a ref: a tag, a branch, or a **full** 40-character commit --
+`git fetch` will not resolve an abbreviated hash from a remote. A path works too
+and skips the fetch entirely:
+
+```goose
+import tensor from "../goose-tensor";
+```
+
+Anything importing `tensor.mt` must be built with `goose build`; see
+[Threads](#threads) for why.
 
 ```goose
 import std;
-import tensor from "../tensor";
+import tensor from "ZHENGSY/goose-tensor@v0.7.0";
 
 fn main() {
     var x: f32[3] = [1.0, 2.0, 3.0];
@@ -40,7 +64,8 @@ tensor::zeros(buf, [rows, cols]);
 var v = tensor::view(buf);
 ```
 
-Run `sh tests/run.sh` for the typecheck, 131 unit checks and the example;
+Run `sh tests/run.sh` for the typecheck (which fails on any warning), 143 unit
+checks and the example;
 `sh xval/run.sh` cross-validates the operators against NumPy
 ([Cross-validation](#cross-validation)); `sh bench/run.sh` measures against NumPy
 ([Performance](#performance)).
@@ -119,16 +144,26 @@ count forced to one:
 
 | path | shape | goose | numpy | ratio |
 |---|---|---|---|---|
-| `add_into` | 1M f32 × 20 | 120.4 GB/s | 118.7 GB/s | 1.01x |
-| `add_into`, broadcast bias | 1024×1024 × 5 | 123.8 GB/s | 105.8 GB/s | 1.17x |
-| `sum_into`, last axis | 1024×1024 × 10 | 32.2 GB/s | 33.0 GB/s | 0.98x |
-| `dot` | 1M f32 × 20 | 46.5 GB/s | 630.8 GB/s | 0.07x |
-| `softmax_into` | 256×256 × 10 | 11.4 GB/s | 11.6 GB/s | 0.99x |
-| `matmul_transb_into` | 256³ × 5 | 23.4 GFLOP/s | 1112.6 GFLOP/s | 0.02x |
-| `matmul_into` | 256³ × 5 | 14.4 GFLOP/s | 1262.2 GFLOP/s | 0.01x |
-| `half_decode_into` | 1M × 20 | 123.4 GB/s | 122.4 GB/s | 1.01x |
-| `half_dot` | 1M × 20 | 25.4 GB/s | 3.1 GB/s | 8.2x |
-| `half_matmul_transb_into` | 256³ × 5 | 10.5 GFLOP/s | 1097.4 GFLOP/s | 0.01x |
+| `add_into` | 1M f32 × 20 | 120.4 GB/s | 118.0 GB/s | 1.02x |
+| `add_into`, broadcast bias | 1024×1024 × 5 | 125.8 GB/s | 105.5 GB/s | 1.19x |
+| `sum_into`, last axis | 1024×1024 × 10 | 32.3 GB/s | 33.1 GB/s | 0.97x |
+| `dot` | 1M f32 × 20 | 46.5 GB/s | 616.0 GB/s | 0.08x |
+| `softmax_into` | 256×256 × 10 | 11.4 GB/s | 11.6 GB/s | 0.98x |
+| `exp_into` | 1M f32 × 10 | 6.9 GB/s | 6.2 GB/s | 1.10x |
+| `sqrt_into` | 1M f32 × 10 | 64.9 GB/s | 64.6 GB/s | 1.00x |
+| `matmul_transb_into` | 256³ × 5 | 23.5 GFLOP/s | 1103.2 GFLOP/s | 0.02x |
+| `matmul_into` | 256³ × 5 | 14.4 GFLOP/s | 1213.2 GFLOP/s | 0.01x |
+| `bmm_into` | 8×256³ × 2 | 14.4 GFLOP/s | 1445.3 GFLOP/s | 0.01x |
+| `bmm_transb_into` | 8×256³ × 2 | 23.3 GFLOP/s | 1267.8 GFLOP/s | 0.02x |
+| `half_decode_into` | 1M × 20 | 123.7 GB/s | 122.4 GB/s | 1.01x |
+| `half_dot` | 1M × 20 | 25.2 GB/s | 3.2 GB/s | 7.85x |
+| `half_matmul_transb_into` | 256³ × 5 | 10.4 GFLOP/s | 1097.7 GFLOP/s | 0.01x |
+
+`exp` and `sqrt` are libm calls, not vector work: their GB/s is the operator's
+rate at one read and one write per element, and matching NumPy there is the
+whole point -- they used to pay `at_linear` twice per element and ran 3.8x and
+21x slower. `bmm` is one `matmul_into` per layer; `bmm_transb_into` is the
+projection shape a transformer uses, where every output element is one dot.
 
 Three things to read carefully.
 
@@ -144,13 +179,13 @@ README carried before v0.4.0 was taken the wrong way and was 10x too low.
 **The matmul rows are a hardware comparison, not an implementation one.**
 Accelerate dispatches `sgemm` to AMX, the matrix coprocessor on Apple silicon,
 worth ~1.3 TFLOP/s from one core. Measured against the NEON FMA peak instead --
-4 lanes × 2 flops × 3.5 GHz, ~28 GFLOP/s -- `matmul_transb_into` is at 82% and
+4 lanes × 2 flops × 3.5 GHz, ~28 GFLOP/s -- `matmul_transb_into` is at 84% and
 `matmul_into` at 51%, the difference being that `(k, n)` weights are read down
 their columns. `docs/design.md` §13 has the breakdown.
 
 ### Threads
 
-`mt/` is a second package over the same kernels. Its numbers, same machine, same
+`mt.goose` is a module of the same package over the same kernels. Its numbers, same machine, same
 `goose build`, serial against a pool of eight:
 
 | path | shape | serial | 8 workers | |
@@ -161,11 +196,15 @@ their columns. `docs/design.md` §13 has the breakdown.
 | `matmul_into` | 512³ | 12.8 | 38.4 | 2.99x |
 | `matmul_transb_into` | 1×4096×4096 | 12.1 | 12.1 | falls back |
 
+The serial column here is from the same run as the worker column, so it differs
+by a few percent from the table above -- the ratio is the point, not the absolute
+speed.
+
 The last row is the interesting one. Goose threads share no memory, so a worker
 is a separate program that gets a *copy* of its block: crossing a thread boundary
 is a copy, and copies do not get cheaper as the pool grows. A single-token
 projection moves 200 MB to do 33 MFLOP -- 0.17 flops per byte -- so the pool
-declines it and the serial kernel runs instead. `mt/worth_it` is that judgement,
+declines it and the serial kernel runs instead. `mt::worth_it` is that judgement,
 and it is why this is not the default.
 
 Not the default for a second reason: a Goose program that holds a `thread_fn`
@@ -198,7 +237,7 @@ because each weight must be converted before it can multiply.
 | `kernels` | flat-slice `checkfree` kernels: `add_k` … `argmax_k` |
 | `ops` | `add_into` … `clamp_into`, `sqrt/exp/log/tanh_into`, `dot` |
 | `reduce` | `sum/mean/max/min_into(dst, src, axes, keepdims)`, `*_all`, `argmax_all` |
-| `matmul` | `matmul_into`, `matmul_transb_into`, `bmm_into`, `can_matmul` |
+| `matmul` | `matmul_into`, `matmul_transb_into`, `bmm_into`, `bmm_transb_into`, `linear_into`, `can_matmul` |
 | `linalg` | `softmax_axis_into`, `softmax_into` |
 | `half` | `half_to_f32`, `f32_to_half`, `half_decode_into`, `half_encode_into`, `half_dot`, `half_matmul_transb_into` |
 | `buffer` | `Buffer<T>`, `buffer`, `reserve`, `view`, `zeros`, `filled` |
@@ -242,7 +281,7 @@ The design was gated on compiler facts, each a file in `spike/`:
   (`include/simd.h`): SSE2 baseline plus run-time AVX2 on x86-64, NEON on arm64.
   Reductions deliberately do not use FMA, so a sum is the same bits on every
   ISA; that costs about half the peak FLOPs on those paths.
-- **Threading is a separate package, and one call at a time.** `mt/` needs
+- **Threading is a module, and one call at a time.** `import tensor.mt;` needs
   `goose build`, and its queues are one per type per process, so two threads
   calling `mt::matmul_into` concurrently would mix their blocks. One at a time.
 - **AVX2 is chosen at run time, AVX-512 is not used.** An x86 build carries both
@@ -251,8 +290,10 @@ The design was gated on compiler facts, each a file in `spike/`:
   operator converts to f32, so there is no `f16` arithmetic and no implicit
   promotion; bf16 is not implemented. `T` is the buffer's element type.
 - **No negative strides** and no arbitrary axis permutation beyond `permute`.
-- **`bmm` is a reference loop**, not a blocked kernel; it exists for correctness
-  and for shapes that do not fit `matmul_transb`.
+- **`bmm` is one `matmul_into` per batch layer**, so a contiguous batch reaches
+  the flat kernel and a strided one the four-column loop. `bmm_transb_into` is
+  the (batch, m, k) @ (batch, n, k) form a projection uses, and it is 1.6-2.4x
+  faster than `bmm_into` because each output element becomes one dot product.
 - **`max`/`min` reductions make two passes** to avoid needing a smallest value
   for a generic `T`.
 - **No sort, no gather/scatter, no FFT.** Out of scope for v0.2.

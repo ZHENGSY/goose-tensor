@@ -1,8 +1,11 @@
 # API reference
 
-Everything in `namespace tensor`, plus the second package in `mt/` (its own
-`namespace mt`). Anything not listed here is internal and may
-change without a version bump: `Run`, `Run1`, `Plan`, `run_base`, `run_base1`,
+Everything in `namespace tensor`, plus the module `tensor.mt` (its own
+`namespace mt`). The package root is this repository: `tensor.goose` at the
+root, `mt.goose` beside it. `import tensor from "ZHENGSY/goose-tensor@v0.7.0";`
+declares the package and imports the entry module; `import tensor.mt;` imports
+the pool. Anything not listed here is internal and may change without a version
+bump: `Run`, `Run1`, `Plan`, `run_base`, `run_base1`,
 `plan_reduce`, `accumulate`, `seed_regions`, `update_max`, `update_min`, `flat`,
 `lin_offset`, `fail`.
 
@@ -12,6 +15,13 @@ change without a version bump: `Run`, `Run1`, `Plan`, `run_base`, `run_base1`,
 writes into a view the caller built. Nothing returns a newly allocated tensor,
 because there is nowhere to allocate from. The destination's shape must already
 be the output shape; `dst` must be a distinct variable from the inputs.
+
+`dst` is a `View<T>&`, so it must be a **place**, not a value: `d = tensor::view(b)`
+then `add_into(d, a, b)` compiles, while `add_into(tensor::view(b), a, b)` does
+not ("no matching overload"). This is deliberate. Only the operators that replace
+the destination's shape or strides -- `reshape_into`, `permute`, `transpose` --
+need the reference, but the signature is uniform so a destination always looks
+like one.
 
 **Abort model.** Goose has no exceptions and no error returns. A violated
 precondition aborts the process with `tensor: <message>`. This is programmer
@@ -40,9 +50,16 @@ different buffer if the views overlap partially).
 
 **Paths.** Each elementwise operator picks one of three paths: all-contiguous
 (one `checkfree` kernel over the whole count), unit-stride last axis (one kernel
-call per run), or fully strided (a reference loop). They compute the same values.
-`matmul_into` and `matmul_transb_into` reassociate the summation, so a result is
-reproducible for a given call but not bit-identical between the two.
+call per run), or fully strided (a reference loop). They return **the same bits**,
+not merely the same values -- every path uses the same summation tree -- and
+`tests/tensor_test.goose` asserts it with `==` for softmax, `dot`, `sum_all` and
+`max`/`min`.
+
+`matmul_into` and `matmul_transb_into` are different sums: `(k,n)` and `(n,k)`
+layout reassociate the same product differently, so `a @ b` and `a @ b^T` of the
+same numbers need not agree in the last bit. Within one of them, the contiguous
+and strided routes do agree; that is what `tests/mt_test.goose` and the
+`matmul` lines of the equivalence family check.
 
 ## core.goose
 
@@ -157,7 +174,7 @@ kernel's `assert` documents its length requirement.
 | `add_into sub_into mul_into div_into` | elementwise, exact shapes | no implicit broadcast |
 | `maximum_into minimum_into` | elementwise max / min | NaN propagates as the comparison does: `max(NaN, x)` keeps `x` |
 | `fill_into(dst, v)` | every element becomes `v` | |
-| `copy_into(dst, src)` | elementwise copy | same shape |
+| `copy_into(dst, src)` | elementwise copy | same shape; a contiguous `dst` with a strided `src` is the `to_contiguous` operation, so no separate helper exists |
 | `axpy_into(dst, x, alpha)` | `dst += alpha * x` | `dst` and `x` may be the same view |
 | `add_scalar_into mul_scalar_into` | `dst = a ± s`, `dst = a * s` | |
 | `neg_into abs_into relu_into` | unary | `abs` of the most negative integer aborts, as `abs` does |
@@ -211,21 +228,31 @@ propagated. If a region is all NaN, the result is the seeded first element.
 |---|---|---|
 | `matmul_into(dst&, a, b)` | `(m,k) @ (k,n) -> (m,n)` | four output columns in flight when the destination row and `b`'s row are unit-stride |
 | `matmul_transb_into(dst&, a, b)` | `(m,k) @ (n,k)^T -> (m,n)` | the GGUF `(out, in)` layout; one `dot_k` per output element when both rows are unit-stride |
-| `bmm_into(dst&, a, b)` | `(batch,m,k) @ (batch,k,n) -> (batch,m,n)` | reference loop |
+| `bmm_into(dst&, a, b)` | `(batch,m,k) @ (batch,k,n) -> (batch,m,n)` | one `matmul_into` per layer; a layer contiguous inside the batch reaches the flat kernel |
+| `bmm_transb_into(dst&, a, b)` | `(batch,m,k) @ (batch,n,k)^T -> (batch,m,n)` | the projection shape; one `dot_k` per output element per layer |
+| `linear_into(dst&, x, w, bias)` | `(m,k) @ (n,k)^T + bias(n) -> (m,n)` | one pass; `dot_k` then one add, so it equals `matmul_transb_into` plus a broadcast add bit for bit |
 | `can_matmul(a, b)` | predicate for the `matmul_into` shapes | |
 
-`bmm` has no flat-dot shortcut on purpose: in a `(batch,k,n)` operand the `k`
-axis is the middle one, so its stride is `n`, not 1. The reference loop walks it
-through strides.
+`bmm_into` has no flat-dot shortcut of its own: in a `(batch,k,n)` operand the
+`k` axis is the middle one, so its stride is `n`, not 1. Delegating each layer
+to `matmul_into` is what gives a contiguous batch the flat kernel anyway.
+`bmm_transb_into` is 1.6-2.4x faster on the same shapes because every output
+element becomes one contiguous dot product over `k` instead of a walked sum.
 
-## mt/ -- the thread pool
+`linear_into` fuses the bias, so it saves one pass over `m x n` and nothing else:
+measured 6% at 256 cubed, 1% at 512, and 2% *slower* at `m = 1`, where the
+per-column `dot_k` gives up the four-column unrolling `matmul_transb` uses. It is
+there for the call-site clarity and for the bit-identical guarantee, not as a
+performance win.
 
-A separate package, `import mt from "../mt"`, with the same two products and the
-same contract. It is separate because a Goose program holding a `thread_fn` that
-uses a queue cannot be run by `goose run` -- TinyCC cannot place thread-local
-storage -- and that would take the edit-run loop away from every user of
-`tensor`, including its own tests. A program that imports `mt` is a program that
-builds with `goose build`.
+## mt -- the thread pool
+
+A module of the same package, `import tensor.mt;`, with the same two products and
+the same contract. It is a separate module rather than part of `tensor` because a
+Goose program holding a `thread_fn` that uses a queue cannot be run by `goose
+run` -- TinyCC cannot place thread-local storage -- and that would take the
+edit-run loop away from every user of `tensor`, including its own tests. A
+program that imports `tensor.mt` is a program that builds with `goose build`.
 
 | function | notes |
 |---|---|

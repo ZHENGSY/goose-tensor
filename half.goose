@@ -68,7 +68,7 @@ fn half_to_f32(h: u16) -> f32 {
     let m = h & 1023;
     var v: f32 = 0.0;
     if e == 0 {
-        if m != 0 { v = (m as f32) * 5.9604644775390625e-8; }   // 2^-24
+        if m != 0 { v = m * 5.9604644775390625e-8; }   // 2^-24
     } else if e == 31 {
         if m == 0 {
             var one: f32 = 1.0;
@@ -79,7 +79,7 @@ fn half_to_f32(h: u16) -> f32 {
             v = zero / zero;
         }
     } else {
-        v = (1.0 + (m as f32) * 9.765625e-4) * HALF_POW2[e + 16];
+        v = (1.0 + m * 9.765625e-4) * HALF_POW2[e + 16];
     }
     if sign == 1 { return -v; }
     return v;
@@ -123,7 +123,7 @@ fn f32_to_half(x: f32) -> u16 {
         // Normal: 10-bit mantissa, exponent biased by 15.
         let scaled = (s - 1.0) * 1024.0;
         var mant: i64 = scaled as i64;
-        let frac = scaled - (mant as f32);
+        let frac = scaled - mant;
         if frac > 0.5 {
             mant += 1;
         } else if frac == 0.5 {
@@ -142,7 +142,7 @@ fn f32_to_half(x: f32) -> u16 {
     // would produce with a zero exponent.
     let sm = a * 16777216.0;                        // a * 2^24
     var mant: i64 = sm as i64;
-    let frac = sm - (mant as f32);
+    let frac = sm - mant;
     if frac > 0.5 {
         mant += 1;
     } else if frac == 0.5 {

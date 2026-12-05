@@ -404,3 +404,49 @@ checkfree fn argmax_k<T>(a: const T[:]) -> i64 {
     }
     return best;
 }
+
+// --- transcendental ----------------------------------------------------------
+//
+// A libm call per element, so the body is scalar whichever path runs it. These
+// exist because the address arithmetic is what costs: `at_linear` is two O(rank)
+// divisions per element, and on a contiguous 1024x1024 that was 3.8x the work of
+// `exp` and 21x the work of `sqrt`. The kernels remove it; they do not vectorise.
+
+checkfree fn sqrt_k<T>(dst: T[:], a: const T[:]) {
+    assert(dst.len == a.len);
+    for i in a.len { dst[i] = sqrt(a[i]); }
+}
+
+checkfree fn exp_k<T>(dst: T[:], a: const T[:]) {
+    assert(dst.len == a.len);
+    for i in a.len { dst[i] = exp(a[i]); }
+}
+
+checkfree fn log_k<T>(dst: T[:], a: const T[:]) {
+    assert(dst.len == a.len);
+    for i in a.len { dst[i] = log(a[i]); }
+}
+
+checkfree fn tanh_k<T>(dst: T[:], a: const T[:]) {
+    assert(dst.len == a.len);
+    for i in a.len { dst[i] = tanh(a[i]); }
+}
+
+// `linear`: a projection fused with its bias. The dot is `dot_k`, so one row is
+// the same quantity `matmul_transb` computes, and the bias is one add after it.
+fn linear_flat_k<T>(dst: T[:], a: const T[:], b: const T[:], bias: const T[:],
+                    m: i64, k: i64, n: i64) {
+    assert(dst.len == m * n);
+    assert(a.len == m * k);
+    assert(b.len == n * k);
+    assert(bias.len == n);
+    for i in m {
+        let abase = i * k;
+        let dbase = i * n;
+        let arow = a[abase..abase + k];
+        for j in n {
+            let bbase = j * k;
+            dst[dbase + j] = dot_k(arow, b[bbase..bbase + k]) + bias[j];
+        }
+    }
+}

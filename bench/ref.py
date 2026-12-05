@@ -102,6 +102,30 @@ def main():
     dt = best(softmax, 10)
     out("softmax_256", 20.0 * s.size / dt / 1e9, "GB/s")
 
+    # A batch of products: the shape attention produces.
+    def bmm(q, m, k, n, iters, tag, transposed):
+        a = np.random.rand(q, m, k).astype(np.float32)
+        b = np.random.rand(q, n, k).astype(np.float32) if transposed \
+            else np.random.rand(q, k, n).astype(np.float32)
+        o = np.zeros((q, m, n), np.float32)
+        if transposed:
+            dt = best(lambda: np.matmul(a, np.swapaxes(b, 1, 2), out=o), iters)
+        else:
+            dt = best(lambda: np.matmul(a, b, out=o), iters)
+        out(tag, 2.0 * q * m * k * n / dt / 1e9, "GFLOP/s")
+
+    bmm(8, 256, 256, 256, 2, "bmm_8x256", False)
+    bmm(8, 256, 256, 256, 2, "bmm_transb_8x256", True)
+
+    # exp / sqrt: a libm call per element, so this is the operator's rate on both
+    # sides rather than a bandwidth number.
+    ex = np.full(1 << 20, 0.5, np.float32)
+    eo = np.zeros(1 << 20, np.float32)
+    dt = best(lambda: np.exp(ex, out=eo), 10)
+    out("exp_1m", 8.0 * (1 << 20) / dt / 1e9, "GB/s")
+    dt = best(lambda: np.sqrt(ex, out=eo), 10)
+    out("sqrt_1m", 8.0 * (1 << 20) / dt / 1e9, "GB/s")
+
     # f16 storage: decode, encode, and a projection with half weights. NumPy has
     # float16 as an element type, so these are the same arithmetic.
     n = 1 << 20

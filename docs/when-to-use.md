@@ -109,7 +109,7 @@ those units — it is a dedicated matrix coprocessor, not a wider vector registe
 
 ### 2. Shared-memory threads
 
-`mt/` exists and works, but a Goose worker is a separate program that receives a
+`mt.goose` exists and works, but a Goose worker is a separate program that receives a
 *copy* of its block: the queues are the only channel, and the language has no
 shared memory. At 256 cubed that copy is roughly half the call, which is why the
 pool delivers 2.2x from four blocks instead of ~4x. A `pthread` kernel sharing
@@ -210,10 +210,10 @@ The arrangement that uses each side for what it is good at:
   pipeline, and it is already at parity.
 - **C** owns the GEMM. One entry point, one place to swap in BLAS, cuBLAS or a
   tuned kernel for the target.
-- **`mt/`** covers the shapes BLAS is not called for — tall-skinny products,
+- **`mt.goose`** covers the shapes BLAS is not called for — tall-skinny products,
   odd dimensions, platforms with no BLAS — and stays bit-identical to the serial
   path by construction.
-- **`goose run`** stays available for everything that does not import `mt/`,
+- **`goose run`** stays available for everything that does not import `tensor.mt`,
   which is the entire edit-run loop for the non-matrix code.
 
 This is not a compromise. It is the shape the measurements point at: parity where

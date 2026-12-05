@@ -139,14 +139,38 @@ fn matmul_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
         let t1 = b.strides[1];
         let d0 = dst.strides[0];
         let d1 = dst.strides[1];
+        // The same shape as `matmul_flat_k`: four output columns in flight, each
+        // one a single accumulator over `k` in order. That keeps a strided
+        // product bit-identical to a contiguous one, and it is faster than one
+        // column at a time even with the stride arithmetic.
         for i in m {
             let abase = i * s0;
             let dbase = i * d0;
-            for j in n {
-                let bbase = j * t1;
+            var j: i64 = 0;
+            while j + 3 < n {
+                var e0 = default<T>();
+                var e1 = default<T>();
+                var e2 = default<T>();
+                var e3 = default<T>();
+                for p in k {
+                    let aip = a.data[abase + p * s1];
+                    let bbase = p * t0;
+                    e0 += aip * b.data[bbase + j * t1];
+                    e1 += aip * b.data[bbase + (j + 1) * t1];
+                    e2 += aip * b.data[bbase + (j + 2) * t1];
+                    e3 += aip * b.data[bbase + (j + 3) * t1];
+                }
+                dst.data[dbase + j * d1] = e0;
+                dst.data[dbase + (j + 1) * d1] = e1;
+                dst.data[dbase + (j + 2) * d1] = e2;
+                dst.data[dbase + (j + 3) * d1] = e3;
+                j += 4;
+            }
+            while j < n {
                 var s = default<T>();
-                for p in k { s += a.data[abase + p * s1] * b.data[p * t0 + bbase]; }
+                for p in k { s += a.data[abase + p * s1] * b.data[p * t0 + j * t1]; }
                 dst.data[dbase + j * d1] = s;
+                j += 1;
             }
         }
     }
@@ -211,6 +235,11 @@ fn bmm_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
         fail(str("bmm: destination is ", dst.shape[0], "x", dst.shape[1], "x", dst.shape[2],
                  ", needs ", q, "x", m, "x", n));
     }
+    // One batch layer at a time, through the ordinary 2-D operator: `view_of`
+    // trims each sub-view to its own span, so a layer that is contiguous inside
+    // the batch reaches `matmul_flat_k` and one that is not takes the four-column
+    // loop -- the same two paths, and therefore the same bits, as calling
+    // `matmul_into` on that layer by hand. `tests/` asserts the equality.
     let as0 = a.strides[0];
     let as1 = a.strides[1];
     let as2 = a.strides[2];
@@ -220,23 +249,88 @@ fn bmm_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
     let ds0 = dst.strides[0];
     let ds1 = dst.strides[1];
     let ds2 = dst.strides[2];
-    // No flat-dot shortcut here: in a (batch, k, n) operand the k axis is the
-    // middle one, so its stride is `n`, not 1. This is the reference loop; the
-    // fast projection path in this package is `matmul_transb_into`.
     for z in q {
-        let abase = z * as0;
-        let bbase = z * bs0;
-        let dbase = z * ds0;
-        for i in m {
-            let arowbase = abase + i * as1;
-            let drowbase = dbase + i * ds1;
-            for j in n {
-                var s = default<T>();
-                for p in k {
-                    s += a.data[arowbase + p * as2] * b.data[bbase + p * bs1 + j * bs2];
-                }
-                dst.data[drowbase + j * ds2] = s;
-            }
-        }
+        var av = view_of(a.data[z * as0..a.data.len], [m, k], [as1, as2]);
+        var bv = view_of(b.data[z * bs0..b.data.len], [k, n], [bs1, bs2]);
+        var dv = view_of(dst.data[z * ds0..dst.data.len], [m, n], [ds1, ds2]);
+        matmul_into(dv, av, bv);
+    }
+}
+
+// dst[q] = a[q] @ b[q]^T: a (batch, m, k) and b (batch, n, k). This is the
+// attention and projection shape -- the weights arrive in (out, in) layout,
+// exactly as `matmul_transb_into` takes them -- so no transposed copy is made
+// and each output element is one contiguous dot product.
+fn bmm_transb_into<T>(dst: View<T>&, a: View<T>, b: View<T>) {
+    if a.rank != 3 { fail(str("bmm_transb: left rank is ", a.rank, ", needs 3")); }
+    if b.rank != 3 { fail(str("bmm_transb: right rank is ", b.rank, ", needs 3")); }
+    if dst.rank != 3 { fail(str("bmm_transb: destination rank is ", dst.rank, ", needs 3")); }
+    let q = a.shape[0];
+    let m = a.shape[1];
+    let k = a.shape[2];
+    let n = b.shape[1];
+    if b.shape[0] != q { fail(str("bmm_transb: batch sizes differ, ", q, " against ", b.shape[0])); }
+    if b.shape[2] != k {
+        fail(str("bmm_transb: inner dimensions differ, ", k, " against ", b.shape[2]));
+    }
+    if dst.shape[0] != q || dst.shape[1] != m || dst.shape[2] != n {
+        fail(str("bmm_transb: destination is ", dst.shape[0], "x", dst.shape[1], "x",
+                 dst.shape[2], ", needs ", q, "x", m, "x", n));
+    }
+    let as0 = a.strides[0];
+    let as1 = a.strides[1];
+    let as2 = a.strides[2];
+    let bs0 = b.strides[0];
+    let bs1 = b.strides[1];
+    let bs2 = b.strides[2];
+    let ds0 = dst.strides[0];
+    let ds1 = dst.strides[1];
+    let ds2 = dst.strides[2];
+    for z in q {
+        var av = view_of(a.data[z * as0..a.data.len], [m, k], [as1, as2]);
+        var bv = view_of(b.data[z * bs0..b.data.len], [n, k], [bs1, bs2]);
+        var dv = view_of(dst.data[z * ds0..dst.data.len], [m, n], [ds1, ds2]);
+        matmul_transb_into(dv, av, bv);
+    }
+}
+
+// dst = x @ w^T + bias, in one pass: a projection fused with its bias, which is
+// the most common composition in an MLP. The dot product is `dot_k`'s tree and
+// the bias is added once at the end of each element, so the result is
+// bit-identical to `matmul_transb_into` followed by an elementwise broadcast
+// add. The fusion changes the number of passes over `dst`, not the arithmetic.
+fn linear_into<T>(dst: View<T>&, x: View<T>, w: View<T>, bias: View<T>) {
+    if x.rank != 2 { fail(str("linear: input rank is ", x.rank, ", needs 2")); }
+    if w.rank != 2 { fail(str("linear: weight rank is ", w.rank, ", needs 2")); }
+    if dst.rank != 2 { fail(str("linear: destination rank is ", dst.rank, ", needs 2")); }
+    if bias.rank != 1 { fail(str("linear: bias rank is ", bias.rank, ", needs 1")); }
+    let m = x.shape[0];
+    let k = x.shape[1];
+    let n = w.shape[0];
+    if w.shape[1] != k {
+        fail(str("linear: inner dimensions differ, ", k, " against ", w.shape[1]));
+    }
+    if dst.shape[0] != m || dst.shape[1] != n {
+        fail(str("linear: destination is ", dst.shape[0], "x", dst.shape[1],
+                 ", needs ", m, "x", n));
+    }
+    if bias.shape[0] != n {
+        fail(str("linear: bias has ", bias.shape[0], " elements, needs ", n));
+    }
+    if is_contiguous(x) && is_contiguous(w) && is_contiguous(dst) && is_contiguous(bias) &&
+       x.data.len == m * k && w.data.len == n * k && dst.data.len == m * n &&
+       bias.data.len == n {
+        linear_flat_k(dst.data, x.data, w.data, bias.data, m, k, n);
+        return;
+    }
+    // Non-contiguous operands fall back to the two operators in order: the same
+    // arithmetic in two passes. A fused kernel per stride shape would be a
+    // compile-time explosion for a case that is not on the hot path.
+    matmul_transb_into(dst, x, w);
+    let d0 = dst.strides[0];
+    let d1 = dst.strides[1];
+    let b0 = bias.strides[0];
+    for i in m {
+        for j in n { dst.data[i * d0 + j * d1] += bias.data[j * b0]; }
     }
 }

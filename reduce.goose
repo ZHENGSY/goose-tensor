@@ -266,9 +266,25 @@ fn sum_all<T>(v: View<T>) -> T {
     let n = numel(v);
     if n == 0 { return default<T>(); }
     if is_contiguous(v) { return sum_k(v.data[..n]); }
-    var s = default<T>();
-    for i in n { s += v.data[at_linear(v, i)]; }
-    return s;
+    // `sum_k`'s tree, not one accumulator: the same elements summed in the same
+    // order, so a strided view sums to the same bits as a contiguous one.
+    var s0 = default<T>();
+    var s1 = default<T>();
+    var s2 = default<T>();
+    var s3 = default<T>();
+    var i: i64 = 0;
+    while i + 3 < n {
+        s0 += v.data[at_linear(v, i)];
+        s1 += v.data[at_linear(v, i + 1)];
+        s2 += v.data[at_linear(v, i + 2)];
+        s3 += v.data[at_linear(v, i + 3)];
+        i += 4;
+    }
+    while i < n {
+        s0 += v.data[at_linear(v, i)];
+        i += 1;
+    }
+    return (s0 + s1) + (s2 + s3);
 }
 
 fn max_all<T>(v: View<T>) -> T {

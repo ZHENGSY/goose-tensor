@@ -1,5 +1,125 @@
 # Changelog
 
+## 0.7.0
+
+The package is the repository, and one operator now gives one answer.
+
+A package is a directory whose entry file `<name>.goose` sits at its **root**.
+This repository kept the library in `tensor/`, so the entry was at
+`tensor/tensor.goose` -- a subdirectory named after the package, which reads as
+correct and is not. `import tensor from "owner/repo@v0.6.1"` failed with
+
+```
+error: the package tensor at ~/.goose/pkg/.../v0.6.1/ has no tensor.goose
+```
+
+Path imports never saw it, because every test, benchmark and example in this
+repository reaches the entry by path. The only program that could see it was one
+this repository does not contain: someone else's.
+
+### Breaking
+
+- **The entry moved to the repository root.** `tensor/tensor.goose` is now
+  `tensor.goose`, and every module moved beside it. A path import changes from
+  `"../tensor"` to `"../.."`; a git import keeps the same package name, so
+  `import tensor from "ZHENGSY/goose-tensor@v0.7.0";` is the whole declaration.
+- **`mt` is a module of `tensor`, not a second package.** It was `mt/` with its
+  own root, which forced it to declare `import tensor from "../tensor"` -- a
+  *path*, while a consumer declares `tensor` by *ref*, and the same package from
+  two sources is an error. Now it is `mt.goose` at the root, `namespace mt`,
+  `import tensor.mt;`. The `goose build` requirement did not change: a program
+  importing it still needs a real compiler, and still cannot be `goose run`.
+  What did change is that `tensor` alone keeps `goose run` for everyone else.
+
+### Fixed
+
+Four operators returned different bits depending on how the caller built the
+view. Not different rounding -- different results:
+
+| operator | contiguous | strided | cause |
+|---|---|---|---|
+| `softmax_into` | 490 of 2048 elements differed, max 1.5e-8 | | one path divided, the other multiplied by a reciprocal |
+| `dot` | 33461.617 | 33461.61 | kernel summed four streams, fallback summed one |
+| `sum_all` | 289.96002 | 289.96005 | same |
+| `sum_axis_into` | same as above, per axis | | same |
+
+`near()` in the tests hid all four, because one ulp is inside any tolerance you
+would choose. The fix is structural where it can be: the strided paths now use
+the same four-stream tree and the same reciprocal as the kernels, so a layout
+changes the address arithmetic and never the summation.
+
+- **`sqrt_into` / `exp_into` / `log_into` / `tanh_into`** did not take the fast
+  path at all: they paid `at_linear` twice per element, which is two divisions
+  each. They now dispatch the way `relu_into` does -- flat kernel for a
+  contiguous view, one kernel per unit-stride run, per-element loop otherwise.
+  `exp` went from 3.8x slower than NumPy to 1.10x; `sqrt` from **21x** to 1.00x.
+- **`bmm_into`** ran a reference loop instead of the matrix kernel: 3.1 to 7.3
+  GFLOP/s at 8x128 cubed, 3.1 to 14.5 at 8x256, 4.1 to 15.6 at 32x64. It now
+  delegates per layer to `matmul_into`, which is why it is bit-identical to the
+  serial path by construction rather than by coincidence.
+- **Four redundant `as f32` casts** in `half.goose`; `goose check` on the
+  package is now warning-free.
+
+### Added
+
+- `bmm_transb_into`, the attention and projection shape: batched, weights as
+  `(n, k)`. 1.6-2.4x the untransposed form at the shapes a transformer uses.
+- `linear_into(dst, x, w, bias)`, one operator instead of two -- 6% at 256
+  cubed, 1% at 512, and **2% slower at m=1**, where fusing the bias write costs
+  more than it saves. Documented with that number rather than averaged out.
+- `path_equivalence()` in `tests/tensor_test.goose`: 12 checks that build the
+  same tensor two ways and compare bits. 131 checks became 143. It was written
+  before the fixes and failed on them -- 3 FAILs against the old code -- which
+  is the only reason to trust it now. It also found the `dot` and `sum_all`
+  divergences, which were not in the review that prompted this.
+- `docs/when-to-use.md`, and two sections in `docs/design.md`: §17 on why the
+  package is the repository, §18 on one operator one answer.
+
+### Not done, on purpose
+
+- **CI.** `.github/workflows/ci.yml` is written -- macos-14 for native NEON plus
+  Rosetta, goose pinned to v2026.4, `sh tests/run.sh` -- and is not in this tag.
+  The credential that publishes this repository carries `repo` and not
+  `workflow`, and GitHub refuses the push rather than dropping the file. Add it
+  from a session with that scope; the workflow itself needs no edits.
+
+- **`to_contiguous`.** `copy_into` with a contiguous destination *is* that
+  operation; a second name would be a second spelling of one thing.
+- **A `goose format --check` gate in `tests/run.sh`.** 15 or more files are
+  unformatted today, so the gate would either fail on arrival or need a baseline
+  that hides the next real diff. It belongs in its own commit.
+- **`dst` as a value.** `copy_into(at::contiguous(...), v)` reports "no matching
+  overload", and that is the contract working: `dst` is a `View<T>&`, a
+  reference, so it must be a place. A temporary has no place to write to.
+
+### Measured
+
+M3 Pro, `goose build`, single thread, best of three on an idle machine, against
+NumPy with BLAS pinned to one thread:
+
+| path | shape | v0.6.1 | v0.7.0 | |
+|---|---|---|---|---|
+| `exp_into` | 1M f32 | 1.8 GB/s | 6.9 GB/s | 3.8x |
+| `sqrt_into` | 1M f32 | 3.1 | 64.9 | 21x |
+| `bmm_into` | 8x256 cubed | 3.1 GFLOP/s | 14.4 | 4.6x |
+| `bmm_transb_into` | 8x256 cubed | -- | 23.3 | new |
+
+The rest is unchanged within run-to-run noise: `add` 120.4 GB/s, `add` with
+broadcast 125.8, `sum` last axis 32.3, `dot` 46.5, `softmax` 11.4,
+`matmul_transb_into` 23.5 GFLOP/s at 256 cubed, `half_decode_into` 123.7. Read
+the matmul rows against the NEON FMA peak, not against NumPy: NumPy reaches AMX,
+a matrix coprocessor, and that is the gap `docs/when-to-use.md` exists to size.
+
+### Tests
+
+143 unit checks (12 path-equivalence), 37 threaded groups, 508 cross-validation
+cases, f16 twice, SSE2 and AVX2 under Rosetta, and the example -- all green.
+
+## 0.6.1
+
+`docs/when-to-use.md`: the answer to "when this library, when a C wrapper",
+with the measurements behind it. Documentation only.
+
 ## 0.6.0
 
 The matrix products on a thread pool, in a package of their own.

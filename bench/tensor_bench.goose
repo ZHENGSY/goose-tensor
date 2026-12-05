@@ -268,11 +268,66 @@ fn best_half_matmul(m: i64, k: i64, n: i64, iters: i64) -> f64 {
     return 2.0 * (m as f64) * (n as f64) * (k as f64) * (iters as f64) / best / 1.0e9;
 }
 
+
+// exp and sqrt: one read and one write per element, but the work is a libm call,
+// so neither column is a bandwidth number. What the case measures is the
+// address arithmetic the operator no longer pays on a contiguous view.
+fn best_unary(kind: i64, n: i64, iters: i64) -> f64 {
+    var a = tensor::buffer<f32>();
+    var d = tensor::buffer<f32>();
+    tensor::filled(a, [n], 0.5);
+    tensor::zeros(d, [n]);
+    var av = tensor::view(a);
+    var dv = tensor::view(d);
+    var best = 1.0e30;
+    for round in REPEAT {
+        let t = clock();
+        for it in iters {
+            if kind == 0 { tensor::exp_into(dv, av); } else { tensor::sqrt_into(dv, av); }
+        }
+        let dt = clock() - t;
+        if dt < best { best = dt; }
+    }
+    return gbs(8.0 * (n as f64) * (iters as f64), best);
+}
+
+
+// A batch of independent products, the shape attention produces. `transposed`
+// carries the weights in (out, in) layout, which is how every projection in a
+// transformer is stored, so the untransposed case cannot reuse `dot`.
+fn best_bmm(q: i64, m: i64, k: i64, n: i64, transposed: bool, iters: i64) -> f64 {
+    var a = tensor::buffer<f32>();
+    var b = tensor::buffer<f32>();
+    var d = tensor::buffer<f32>();
+    tensor::filled(a, [q, m, k], 0.5);
+    if transposed { tensor::filled(b, [q, n, k], 0.25); }
+    else { tensor::filled(b, [q, k, n], 0.25); }
+    tensor::zeros(d, [q, m, n]);
+    var av = tensor::view(a);
+    var bv = tensor::view(b);
+    var dv = tensor::view(d);
+    var best = 1.0e30;
+    for round in REPEAT {
+        let t = clock();
+        for it in iters {
+            if transposed { tensor::bmm_transb_into(dv, av, bv); }
+            else { tensor::bmm_into(dv, av, bv); }
+        }
+        let dt = clock() - t;
+        if dt < best { best = dt; }
+    }
+    return 2.0 * (q as f64) * (m as f64) * (k as f64) * (n as f64) * (iters as f64) / best / 1.0e9;
+}
+
 fn main() {
     out("add_1m", best_add(1 << 20, 20), "GB/s");
     out("add_bcast_1024", best_bcast(1024, 1024, 5), "GB/s");
     out("sum_rows_1024", best_sum(1024, 1024, 10), "GB/s");
     out("dot_1m", best_dot(1 << 20, 20), "GB/s");
+    out("exp_1m", best_unary(0, 1 << 20, 10), "GB/s");
+    out("sqrt_1m", best_unary(1, 1 << 20, 10), "GB/s");
+    out("bmm_8x256", best_bmm(8, 256, 256, 256, false, 2), "GFLOP/s");
+    out("bmm_transb_8x256", best_bmm(8, 256, 256, 256, true, 2), "GFLOP/s");
     out("matmul_128", best_transb(128, 128, 128, 20, false), "GFLOP/s");
     out("matmul_256", best_matmul(256, 256, 256, 5, false), "GFLOP/s");
     out("matmul_512", best_matmul(512, 512, 512, 2, false), "GFLOP/s");

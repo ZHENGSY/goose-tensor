@@ -140,6 +140,12 @@ No `B^T` buffer, no special kernel. For a GGUF `(out, in)` weight, `w` is
 projection. This is the concrete payoff of building the view layer before the
 kernels.
 
+It is no longer the only path. `matmul_transb_into` has a flat kernel for the
+fully contiguous case and a `dot_k` path when both rows are unit-stride, and
+`transpose` + `matmul_into` is the fallback when neither holds. The view layer is
+what makes the fallback correct; the two fast paths are what make a projection
+competitive, and they are why `bmm_transb_into` is 1.6-2.4x `bmm_into`.
+
 ## 7. What is deliberately missing
 
 - **Negative strides.** They complicate bounds checks (an offset can run
@@ -440,8 +446,8 @@ follow, and both were measured rather than assumed:
   them scalar. The elementwise map was 112 GB/s, and the reduction paths were
   what the scalar loop gave.
 
-So the kernels are written out: `tensor/include/simd.h`, included through
-`c_headers`, with `tensor/vecops.goose` as the seam.
+So the kernels are written out: `include/simd.h`, included through
+`c_headers`, with `vecops.goose` as the seam.
 
 ### Three implementations, one tree
 
@@ -558,8 +564,8 @@ everything that imports it.
 
 That is a hard constraint, not a bug to work around, and it lines up with what
 the language already says: a program with threads needs `goose build`. So the
-pool is `mt/`, its own package and its own namespace, and importing it is a
-statement that the program builds with a real compiler. `tensor` keeps its
+pool lives in `mt.goose`, under its own namespace, and `import tensor.mt;` is a
+statement that the program builds with a real compiler. `tensor` proper keeps its
 `goose run` loop, which the unit tests, the example and the xval harness all use.
 
 ### The protocol, which the language chose for us
@@ -663,3 +669,132 @@ pool further at small sizes.
   place to put a policy.
 - **Real Intel numbers.** As with §15, everything here is measured on an M3 Pro.
   The pool's shape does not depend on the ISA, but the 8-worker knee does.
+
+## 17. The package is the repository
+
+A package is a directory whose entry file is `<name>.goose` at its root, and the
+name is the one the root imports it by (`docs/design/packages.md` §4.1). Package
+roots in repository subdirectories is a deferred feature (§11), so this is a
+rule the layout has to follow rather than wait out.
+
+Until v0.7 the entry lived at `tensor/tensor.goose`, which meant the published
+repository was not a package. Importing it by ref failed the way the compiler
+says it does:
+
+```
+error: the package tensor at ~/.goose/pkg/.../v0.6.1/ has no tensor.goose
+```
+
+Path imports (`../tensor`) worked, which is why every test, the benchmark, the
+examples and the cross-validation harness never saw it: they all live in this
+repository and reach the entry by path. The failure only appeared in the one
+program this repository does not contain -- someone else's.
+
+### One package, or two
+
+`mt/` had the same problem from the other side. As its own package it would have
+to declare `import tensor from "../tensor"`, which resolves to a *path*; a consumer
+that pulls both from git declares `tensor` by ref, and "the same package from a
+different source" is an error (§4.2). Two repositories would also need two tags
+that agree.
+
+So `mt` became a **module** of the package: `mt.goose` at the root, `namespace
+mt`, `import tensor.mt;`. This is the arrangement §16 already argued for, minus
+the second repository: the module boundary is what keeps a `thread_fn` with a
+queue out of every program that does not ask for one, and `goose run` keeps
+working for all of them. The cost is that `mt.goose` must import its siblings by
+module name (`import views; import ops; import matmul;`) and qualify every call
+into the package as `tensor::...`, because an unqualified `matmul_into` inside
+`namespace mt` binds to the pool's own overload set and the compiler reports a
+call cycle.
+
+`tensor.build` gains `exclude = ["tests", "bench", "xval", "examples", "spike",
+"docs"]`, so the JIT symbol table does not look for `extern fn` in directories
+that hold programs rather than modules.
+
+### Verified from outside
+
+```
+$ goose run prog.goose          # import tensor from "file:///...goose-tensor@<sha>"
+git@commit ok, numel 4 rank 2
+```
+
+both `goose run` and `goose build`, plus a second program with `import
+tensor.mt;` that builds and reports the pool. The same probe against the old
+layout is the error above.
+
+One thing the probe taught: `@<abbreviated sha>` fails with `couldn't find remote
+ref`, because `git fetch` will not resolve an abbreviation from a remote. A tag
+or the full 40 characters works. The README says so, because the error message
+looks like a package problem and is not.
+
+## 18. One operator, one answer
+
+The package promises that the result does not depend on how the caller built the
+view. That is easy to state and was not true.
+
+Three operators disagreed with themselves by one ulp:
+
+| operator | contiguous path | strided path |
+|---|---|---|
+| `softmax` | `x * (1/s)` — one reciprocal per region | `x / s` |
+| `dot` | four accumulators, `(s0+s1)+(s2+s3)` | one accumulator |
+| `sum_all` | `sum_k`'s four accumulators | one accumulator |
+
+Measured on the softmax pair: 490 of 2048 elements differed, maximum 1.5e-8 --
+one ulp near 1.0. `dot` on 1000 elements: 33461.617 against 33461.61.
+
+**Why the tests did not see it.** Every softmax check used `near(...)`, a 5e-4
+tolerance, and the strided case compared against a decimal literal rather than
+against the contiguous path. A one-ulp difference is invisible to a tolerance by
+construction. The `matmul` tests were stricter -- `tests/mt_test.goose` compares
+threaded blocks with `==` -- which is what made the gap look like a matmul-only
+property.
+
+**The fix is to pick one tree and use it everywhere.** The contiguous path's
+four-stream tree wins: it is the faster one, it is what the C kernels implement,
+and `tests/simd_check.c` already proves those agree with the scalar reference.
+The strided paths now sum with the same four streams, and softmax's strided
+normalisation uses the same reciprocal the kernel uses. Choosing "one
+accumulator everywhere" was the other option and would have halved the
+throughput of every reduction to make a slow path the definition.
+
+**The test family is the deliverable.** `path_equivalence()` in
+`tests/tensor_test.goose` runs each multi-route operator -- softmax (flat,
+stride-2, row-padded), `dot`, `sum_all`, `max_all`, `min_all`, `sum` over axis 0
+against axis 1 of the transpose, `bmm` against `matmul`, `linear` against
+`matmul_transb` plus a bias, and `exp`/`sqrt`/`tanh` on contiguous against
+strided sources -- and asserts `==`. Reverting the three fixes makes three of
+them fail; that was checked before the fixes were committed, because a
+regression test that cannot fail is not one.
+
+### What the family found on the way
+
+`bmm_into` was a three-deep loop with one accumulator per output element, which
+is both the slowest route and a fourth tree. It is now one `matmul_into` per
+batch layer: `view_of` trims each layer to its own span, so a layer contiguous
+inside the batch reaches `matmul_flat_k` and a strided one the four-column loop,
+and the result is the same quantity as calling `matmul_into` by hand. Measured
+3.1 -> 7.3 GFLOP/s at 8x128 cubed, 3.1 -> 14.5 at 8x256, 4.1 -> 15.6 at
+32x64. `bmm_transb_into` was added for the shape a transformer actually has:
+`(batch, m, k) @ (batch, n, k)^T`, where every output element is one contiguous
+dot product; it runs 1.6-2.4x the untransposed form.
+
+### The transcendentals were paying for address arithmetic
+
+`sqrt`, `exp`, `log` and `tanh` walked `at_linear` twice per element, and
+`at_linear` is an O(rank) division per axis. The comment above them said a libm
+call leaves nothing for the vectoriser, which is true and was the wrong
+conclusion: the vectoriser was never the cost. On a contiguous 1024x1024,
+`sqrt_into` was 21x a flat `d[i] = sqrt(a[i])` loop and `exp_into` 3.8x. They now
+use `relu_into`'s three-way dispatch, and both land level with NumPy (1.00x and
+1.10x). The kernels are still scalar; what was removed was the address
+arithmetic.
+
+`linear_into` is the other addition. It fuses the projection's bias into the
+same pass, with `dot_k`'s tree plus one add, so it equals
+`matmul_transb_into` plus a broadcast add bit for bit. The measured gain is
+small -- 6% at 256 cubed, 1% at 512, 2% slower at `m = 1` where the per-column
+`dot_k` gives up the four-column unrolling -- and the API is the point: one call
+for the most common composition in an MLP, with a numeric guarantee rather than
+an approximation of one.
