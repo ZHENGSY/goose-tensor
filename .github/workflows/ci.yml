@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # arm64, because NEON is the native path here and Rosetta -- when the image
+    # has it -- is what covers SSE2 and the forced AVX2 kernels. An x86 runner
+    # would never execute the NEON code this repository is developed on.
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: numpy, for the cross-validation
+        run: python3 -m pip install --quiet numpy
+
+      - name: goose toolchain
+        run: |
+          # Pinned to the release this package was developed and verified
+          # against. The package layout depends on the compiler's package
+          # rules, so a floating version would be a silent behaviour change.
+          url=https://github.com/aardappel/goose/releases/download/v2026.4/goose-v2026.4-macos-arm64.tar.gz
+          curl -sSL -o /tmp/goose.tgz "$url"
+          mkdir -p /tmp/goose-pkg
+          tar xzf /tmp/goose.tgz -C /tmp/goose-pkg
+          # The tarball's layout is the release's business, not ours: take the
+          # file named `goose`, and if there is none, whatever executable the
+          # archive ships. Both are a guess above a silent skip.
+          bin=$(find /tmp/goose-pkg -type f -name goose | head -1)
+          [ -n "$bin" ] || bin=$(find /tmp/goose-pkg -type f -perm -111 | head -1)
+          sudo install -m 755 "$bin" /usr/local/bin/goose
+          goose --version
+
+      - name: tests
+        run: sh tests/run.sh
