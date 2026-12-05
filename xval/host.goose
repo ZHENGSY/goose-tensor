@@ -5,7 +5,7 @@
 // No main runs: the emitted `xt_*` exports are called from `ref/xt.py`.
 
 import std;
-import tensor from "../tensor";
+import tensor from "..";
 import xval from ".";
 
 fn main() {}

@@ -1,4 +1,4 @@
-// tensor/views.goose -- constructing views: contiguous, narrow, reshape,
+// views.goose -- constructing views: contiguous, narrow, reshape,
 // broadcast, transpose, permute, squeeze/unsqueeze, flatten, concat.
 //
 // Everything here is metadata-only except `concat_into`, which copies because

@@ -1,4 +1,4 @@
-// tensor/ops.goose -- elementwise operators over views.
+// ops.goose -- elementwise operators over views.
 //
 // Operators require exactly equal shapes and never broadcast implicitly:
 // broadcast is a view transform (`broadcast_to`), kept separate from the loop

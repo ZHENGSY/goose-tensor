@@ -12,15 +12,15 @@ GOOSE=${GOOSE:-goose}
 fail() { echo "FAIL  $*"; exit 1; }
 
 echo "== typecheck =="
-"$GOOSE" check tensor/tensor.goose || fail "tensor/tensor.goose"
-"$GOOSE" check mt/mt.goose || fail "mt/mt.goose"
+"$GOOSE" check tensor.goose || fail "tensor.goose"
+"$GOOSE" check mt.goose || fail "mt.goose"
 
 echo "== unit checks =="
 "$GOOSE" run tests/tensor_test.goose || fail "tests/tensor_test.goose"
 
 echo "== vector kernels, bit for bit, in C =="
 mkdir -p tests/build
-${CC:-cc} -O2 -DTS_STANDALONE -I tensor/include tests/simd_check.c \
+${CC:-cc} -O2 -DTS_STANDALONE -I include tests/simd_check.c \
     -o tests/build/simd_check || fail "compile tests/simd_check.c"
 ./tests/build/simd_check || fail "tests/simd_check.c"
 
@@ -42,12 +42,12 @@ echo "== threaded products (clang, a real pool) =="
 # -DTS_FORCE_AVX2 to be reached. Both runs compare against the scalar loops.
 if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] && arch -x86_64 true 2>/dev/null; then
     echo "== x86-64 kernels under Rosetta (SSE2) =="
-    if clang -target x86_64-apple-macos11 -O2 -DTS_STANDALONE -I tensor/include \
+    if clang -target x86_64-apple-macos11 -O2 -DTS_STANDALONE -I include \
         tests/simd_check.c -o tests/build/simd_check_x86 2>/dev/null; then
         arch -x86_64 ./tests/build/simd_check_x86 || fail "SSE2 kernels"
         echo "== x86-64 kernels under Rosetta (AVX2 forced) =="
         clang -target x86_64-apple-macos11 -O2 -DTS_STANDALONE -DTS_FORCE_AVX2 \
-            -I tensor/include tests/simd_check.c \
+            -I include tests/simd_check.c \
             -o tests/build/simd_check_avx2 2>/dev/null || fail "x86 AVX2 build"
         arch -x86_64 ./tests/build/simd_check_avx2 || fail "AVX2 kernels"
     else

@@ -1,4 +1,4 @@
-// tensor/reduce.goose -- full and axis reductions, with `keepdims`.
+// reduce.goose -- full and axis reductions, with `keepdims`.
 //
 // The axis form takes a set of axes, not one axis, and can retain the reduced
 // axes as size 1. Retaining them is what makes the normalisation pattern work

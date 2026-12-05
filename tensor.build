@@ -1,0 +1,3 @@
+c_headers = ["include/half.h", "include/simd.h"];
+// Not part of the package: programs, the C harness, and the design spikes.
+exclude = ["tests", "bench", "xval", "examples", "spike", "docs"];

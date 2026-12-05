@@ -1,4 +1,4 @@
-// tensor/matmul.goose -- matrix multiplication, batched and transposed forms.
+// matmul.goose -- matrix multiplication, batched and transposed forms.
 //
 // Three entry points, one contract: the destination is a distinct view of rank
 // 2 (or 3 for `bmm`), it must already have the output shape, and it must not

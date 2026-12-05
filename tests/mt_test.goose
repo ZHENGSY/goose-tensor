@@ -22,8 +22,8 @@
 //     so a leftover message would surface as a wrong block in the next one.
 
 import std;
-import tensor from "../tensor";
-import mt from "../mt";
+import tensor from "..";
+import tensor.mt;
 
 var checks: i64 = 0;
 

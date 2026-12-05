@@ -1,4 +1,4 @@
-// tensor/core.goose -- the borrowed N-d view and its indexing.
+// core.goose -- the borrowed N-d view and its indexing.
 //
 // The library owns nothing. A View is a slice plus shape and strides; the
 // caller's buffer is the storage and the compiler checks its lifetime. Nothing

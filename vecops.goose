@@ -1,4 +1,4 @@
-// tensor/vecops.goose -- the explicit vector path, and the overloads that pick it.
+// vecops.goose -- the explicit vector path, and the overloads that pick it.
 //
 // `include/simd.h` holds the kernels: SSE2 plus a run-time AVX2 choice on
 // x86-64, NEON on arm64, plain C everywhere else. This file is the seam. Each

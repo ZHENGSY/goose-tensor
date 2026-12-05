@@ -1,4 +1,4 @@
-// tensor/tensor.goose -- package entry point. `import tensor from "..."` loads
+// tensor.goose -- package entry point. `import tensor from "..."` loads
 // this file, which pulls in every module. All modules share `namespace tensor`.
 //
 // The API works on borrowed `View<T>` values over caller-owned buffers, or on a

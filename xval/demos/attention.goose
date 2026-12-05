@@ -14,7 +14,7 @@
 // square root, elementwise_affine=True).
 
 import std;
-import tensor from "../../tensor";
+import tensor from "../..";
 
 fn emit(key: u8[:], i: i64, j: i64, v: f32) {
     print(key, "_", i, "_", j, " ", v);

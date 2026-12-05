@@ -19,7 +19,7 @@
 //   goose run xval/demos/xtensor.goose
 
 import std;
-import tensor from "../../tensor";
+import tensor from "../..";
 
 fn emit(key: u8[:], i: i64, v: f32) {
     print(key, "_", i, " ", v);

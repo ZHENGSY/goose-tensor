@@ -12,7 +12,7 @@
 //   goose build tests/vec_test.goose    clang: NEON or SSE2/AVX2
 
 import std;
-import tensor from "../tensor";
+import tensor from "..";
 
 fn main() {
     // --- f32: elementwise, reduction, product --------------------------------

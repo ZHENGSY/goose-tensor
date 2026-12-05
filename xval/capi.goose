@@ -26,7 +26,7 @@
 namespace xval;
 
 import std;
-import tensor from "../tensor";
+import tensor from "..";
 
 fn fits(data_len: i64, shape: const i64[:], steps: const i64[:]) -> bool {
     return tensor::can_view_of(data_len, shape, steps);

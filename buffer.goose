@@ -1,4 +1,4 @@
-// tensor/buffer.goose -- the one owning type in the package.
+// buffer.goose -- the one owning type in the package.
 //
 // A `View<T>` borrows storage the caller declared. That is the right default for
 // a library with no heap, but it forces the caller to spell a length at compile

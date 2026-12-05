@@ -1,4 +1,4 @@
-// tensor/linalg.goose -- the transforms that are not a single elementwise map
+// linalg.goose -- the transforms that are not a single elementwise map
 // or a plain reduction: currently softmax along one axis.
 //
 // Softmax is computed per region (all coordinates of the other axes fixed) with

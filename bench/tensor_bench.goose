@@ -15,8 +15,8 @@
 
 import std;
 import os;
-import tensor from "../tensor";
-import mt from "../mt";
+import tensor from "..";
+import tensor.mt;
 
 let REPEAT = 5;
 
@@ -78,7 +78,7 @@ fn best_bcast(rows: i64, cols: i64, iters: i64) -> f64 {
     return gbs(12.0 * (rows as f64) * (cols as f64) * (iters as f64), best);
 }
 
-// `threaded` switches the same product to the pool in `mt/`. The table keeps
+// `threaded` switches the same product to the pool in `mt.goose`. The table keeps
 // both, because the gap between them is the point: one call moves the operands
 // across a thread boundary, and at these sizes that is a tenth of the arithmetic.
 fn best_transb(m: i64, k: i64, n: i64, iters: i64, threaded: bool) -> f64 {

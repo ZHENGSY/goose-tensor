@@ -1,4 +1,4 @@
-// tensor/kernels.goose -- flat-slice kernels: the innermost loop of every
+// kernels.goose -- flat-slice kernels: the innermost loop of every
 // operator, written once, over `T[:]` with no shape or stride arithmetic.
 //
 // Two layers, and the split is the point.

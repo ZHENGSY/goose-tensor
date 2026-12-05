@@ -11,7 +11,7 @@
 // covered by review rather than here.
 
 import std;
-import tensor from "../tensor";
+import tensor from "..";
 
 var passed: i64 = 0;
 var failed: i64 = 0;

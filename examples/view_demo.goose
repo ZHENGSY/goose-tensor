@@ -7,7 +7,7 @@
 // transposed view. The outputs live in `Buffer<T>`s, which the library sizes.
 
 import std;
-import tensor from "../tensor";
+import tensor from "..";
 
 fn main() {
     var x: f32[6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];      // (2, 3)

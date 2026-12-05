@@ -1,4 +1,4 @@
-// mt/mt.goose -- the multi-threaded matrix products, as a package of their own.
+// mt.goose -- the multi-threaded matrix products, as a package of their own.
 //
 // A separate package, because a Goose program that spawns threads needs a real
 // C compiler: `goose run` compiles in process with TinyCC, which cannot place
@@ -8,7 +8,7 @@
 // `tensor`, including its own unit tests. So the parallel forms live here, and a
 // program that imports this package is a program that builds with `goose build`:
 //
-//   import mt from "../mt";
+//   import tensor.mt;
 //   mt::matmul_transb_into(dst, a, b);      // same contract as tensor's
 //
 // The language shapes the design more than the algorithm does. Goose threads
@@ -35,7 +35,9 @@
 namespace mt;
 
 import std;
-import tensor from "../tensor";
+import views;
+import ops;
+import matmul;
 
 // Workers the caller asked for; 0 means "ask the machine".
 var g_workers: i64 = 0;
@@ -299,7 +301,7 @@ fn run_f64(dst: f64[:], a: f64[:], b: f64[:],
 
 // `false` means "not worth threading": the caller keeps the serial operator. The
 // generic form is that answer for every other element type; f32 and f64 override
-// it. Same monomorphise-then-resolve trick as `tensor/vecops.goose`.
+// it. Same monomorphise-then-resolve trick as `vecops.goose`.
 fn run<T>(dst: T[:], a: T[:], b: T[:],
           m: i64, k: i64, n: i64, transposed: bool) -> bool {
     return false;

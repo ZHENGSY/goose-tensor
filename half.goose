@@ -1,4 +1,4 @@
-// tensor/half.goose -- f16 as a storage format, f32 for every operation.
+// half.goose -- f16 as a storage format, f32 for every operation.
 //
 // The general layer is generic over the element type, but f16 cannot be plugged
 // in as `View<f16>`: Goose has no f16, and an arithmetic operator over a half
