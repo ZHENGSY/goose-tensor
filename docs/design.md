@@ -714,6 +714,8 @@ that hold programs rather than modules.
 
 ### Verified from outside
 
+The first probe was a local clone:
+
 ```
 $ goose run prog.goose          # import tensor from "file:///...goose-tensor@<sha>"
 git@commit ok, numel 4 rank 2
@@ -722,6 +724,23 @@ git@commit ok, numel 4 rank 2
 both `goose run` and `goose build`, plus a second program with `import
 tensor.mt;` that builds and reports the pool. The same probe against the old
 layout is the error above.
+
+The one that counts is against the real remote, from a directory that has
+nothing to do with this repository:
+
+```
+$ cd /tmp/gitimport && goose build probe.goose -o probe
+fetching the package tensor from ZHENGSY/goose-tensor@v0.7.0
+built probe
+$ ./probe
+50.0 68.0                          # x @ w^T through the tag
+
+$ goose build mtprobe.goose -o mtprobe && ./mtprobe
+threads=8
+$ goose run mtprobe.goose
+JIT mode does not support threads yet (TinyCC cannot place thread-local
+storage in an in-memory run); compile with -o and a C compiler instead
+```
 
 One thing the probe taught: `@<abbreviated sha>` fails with `couldn't find remote
 ref`, because `git fetch` will not resolve an abbreviation from a remote. A tag
